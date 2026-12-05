@@ -44,15 +44,10 @@ func (vs *VariablesState) Assign(varAss *VariableAssignment, value RuntimeObject
 	if varAss.IsNewDeclaration() {
 		setGlobal = varAss.IsGlobal()
 	} else {
+		// A re-assignment is to a global only if a global of that name
+		// exists; otherwise it is to a temporary variable, however the
+		// assignment was written.
 		setGlobal = vs.GlobalVariableExistsWithName(name)
-
-		// Fallback for loose JSON/Testing:
-		// If variable doesn't exist, but assignment implies Key "VAR=" (Global), create it as global.
-		if !setGlobal && varAss.IsGlobal() {
-			// Check if it exists as local?
-			// For now, assume global preference if VAR= is used.
-			setGlobal = true
-		}
 	}
 
 	// Constructing new variable pointer reference
@@ -94,7 +89,7 @@ func (vs *VariablesState) Assign(varAss *VariableAssignment, value RuntimeObject
 func (vs *VariablesState) SetGlobal(name string, value RuntimeObject) {
 	oldValue, exists := vs.GlobalVariables[name]
 
-	// TODO: ListValue logic (retain list origin)
+	retainListOriginsForAssignment(oldValue, value)
 
 	vs.GlobalVariables[name] = value
 

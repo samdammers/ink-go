@@ -324,13 +324,16 @@ func (s *Story) parseStateList(val map[string]interface{}) (RuntimeObject, error
 
 	if originsVal, ok := val["origins"]; ok {
 		if originsList, ok := originsVal.([]interface{}); ok {
+			names := make([]string, 0, len(originsList))
 			for _, o := range originsList {
 				if name, ok := o.(string); ok {
+					names = append(names, name)
 					if def, ok := s.ListDefinitions.Lists[name]; ok {
 						inkList.Origins = append(inkList.Origins, def)
 					}
 				}
 			}
+			inkList.SetInitialOriginNames(names)
 		}
 	}
 
