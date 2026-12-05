@@ -45,7 +45,7 @@ func (s *Story) stateToDto() *StoryStateDto {
 	if ss.CurrentFlow != nil {
 		dto.CurrentFlowName = ss.CurrentFlow.Name
 	} else {
-		dto.CurrentFlowName = "DEFAULT_FLOW"
+		dto.CurrentFlowName = defaultFlowName
 	}
 
 	// VariablesState
@@ -193,7 +193,8 @@ func threadToDto(t *CallStackThread) CallStackThreadDto {
 
 		if !el.CurrentPointer.IsNull() {
 			if el.CurrentPointer.Container != nil && el.CurrentPointer.Container.GetPath() != nil {
-				elDto.CPath = el.CurrentPointer.Container.GetPath().String()
+				containerPath := el.CurrentPointer.Container.GetPath().String()
+				elDto.CPath = &containerPath
 			}
 		}
 
