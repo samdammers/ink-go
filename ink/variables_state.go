@@ -1,5 +1,10 @@
 package ink
 
+import (
+	"errors"
+	"fmt"
+)
+
 // VariableChangedFunc is a callback for variable changes.
 type VariableChangedFunc func(variableName string, newValue RuntimeObject)
 
@@ -142,9 +147,13 @@ func (vs *VariablesState) GetRawVariableWithName(name string, contextIndex int) 
 			return val
 		}
 
-		// if vs.ListDefsOrigin != nil {
-		// TODO: List definitions access
-		// }
+		// The name of a list item, e.g. "KNOW_ALIEN_REPORT" or "gameState.KNOW_ALIEN_REPORT",
+		// reads as a list that holds just that item.
+		if vs.ListDefsOrigin != nil {
+			if listItemValue := vs.ListDefsOrigin.FindSingleItemListWithName(name); listItemValue != nil {
+				return listItemValue
+			}
+		}
 	}
 
 	return nil
@@ -199,4 +208,43 @@ func (vs *VariablesState) Copy(newCallStack *CallStack) *VariablesState {
 	}
 	// TODO: Default globals, patch, etc.
 	return cp
+}
+
+// Get returns the value of a global variable as a plain Go value: an int,
+// float64, bool or string, a *List for a list or a *Path for a divert target.
+// It returns nil if there is no global variable with that name.
+func (vs *VariablesState) Get(name string) any {
+	obj, ok := vs.GlobalVariables[name]
+	if !ok {
+		obj, ok = vs.DefaultGlobalVariables[name]
+	}
+	if !ok {
+		return nil
+	}
+	if val, isValue := obj.(Value); isValue {
+		return val.GetValueObject()
+	}
+	return nil
+}
+
+// Set assigns a new value to a global variable from game code. The variable
+// must have been declared in the story, and the value must be an int, float,
+// bool or string (or a *List or *Path).
+func (vs *VariablesState) Set(name string, value any) error {
+	if _, declared := vs.GlobalVariables[name]; !declared {
+		if _, declared = vs.DefaultGlobalVariables[name]; !declared {
+			return storyErrorf("Cannot assign to a variable (%s) that hasn't been declared in the story", name)
+		}
+	}
+
+	val := CreateValue(value)
+	if val == nil {
+		if value == nil {
+			return errors.New("cannot pass nil to VariablesState")
+		}
+		return fmt.Errorf("invalid value passed to VariablesState: %v", value)
+	}
+
+	vs.SetGlobal(name, val)
+	return nil
 }

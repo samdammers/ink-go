@@ -35,16 +35,29 @@ go test ./test/...
 go test ./test/persistence_test.go
 ```
 
-### 2. Conformance Tests (`conformance_test.go`)
+### 2. Conformance Tests (`conformance_*_test.go`)
 
-This is the most critical suite. It iterates through the `test/testdata` folder, identifying pairs of `.ink.json` (compiled story) and `.txt` (expected output).
+This is the most critical suite. It is a translation of the conformance tests of the reference Java runtime, [blade-ink-java](https://github.com/bladecoder/blade-ink-java) (`conformance-tests/src/test/java/com/bladecoder/ink/runtime/test`), which in turn mirror the standard ink runtime tests.
 
-- It loads the JSON.
-- It runs the story.
-- It auto-selects choices based on the `.txt` content.
-*   It compares the engine output *exactly* against the expected text.
+- Each Java test class is one top-level Go test (`BasicTextSpecTest` is `TestBasicTextSpec`) and each `@Test` method is one subtest with the Java method name.
+- The expected output is copied from the Java tests, not derived from this runtime.
+- The Java tests compile `inkfiles/<area>/<name>.ink`; the Go tests load the precompiled `test/testdata/<area>/<name>.ink.json` that sits next to the same source. A few sources have no compiled fixture, and those specs are skipped.
 
-**Note:** Our conformance test data is sourced from the [blade-ink-java](https://github.com/bladecoder/blade-ink) project, which in turn mirrors the standard Ink runtime tests. When updating the engine or tracking upstream changes, we should ensure new tests from the reference implementation are imported into `test/testdata`.
+**Known gaps.** The runtime does not pass every spec yet. The ones it fails are listed, with the reason, in `knownGaps` in `test/conformance_gaps_test.go`, and are skipped so that the build stays green while the gap stays visible:
+
+```bash
+# What passes and what is skipped, with reasons
+go test ./test/ -run 'Spec|TestMisc' -v
+
+# Run the known gaps too, to see how they fail or to find entries to remove
+INK_CONFORMANCE_ALL=1 go test ./test/ -run 'Spec|TestMisc'
+```
+
+When a change makes a spec pass, remove its entry from `knownGaps` in the same change. Never add an entry to make a failing change go green: a spec that passed and now fails is a regression.
+
+`TestAllFixturesLoad` separately checks that every compiled story in `test/testdata` can be loaded.
+
+When tracking upstream changes, import new tests and fixtures from the reference implementation.
 
 **If you break a conformance test, you have broken compatibility with standard Ink.**
 

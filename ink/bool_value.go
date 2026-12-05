@@ -1,8 +1,6 @@
 // Package ink provides the runtime for the ink language.
 package ink
 
-import "fmt"
-
 // BoolValue is a value that holds a boolean.
 type BoolValue struct {
 	value[bool]
@@ -49,7 +47,7 @@ func (bv *BoolValue) Cast(newType ValueType) (Value, error) {
 		return NewStringValue("false"), nil
 	}
 
-	return nil, fmt.Errorf("cannot cast BoolValue to %v", newType)
+	return nil, badCast(bv, newType)
 }
 
 func (bv *BoolValue) String() string {

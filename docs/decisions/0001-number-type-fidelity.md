@@ -74,3 +74,17 @@ story.BindExternalFunction("my_func", func(args []any) (any, error) {
 
 - **Behavior**: Whole number floats (`5.0`) become integers (`5`) after a Save/Load cycle.
 - **Responsibility**: Developers binding External Functions must manually check for both `int` and `float64` to prevent runtime panics.
+
+## Addendum: compiled stories keep their number types
+
+The decision above is about **saved state**. It no longer applies to loading a compiled story (`NewStory`).
+
+A compiled `.ink.json` does distinguish the two: the ink compiler writes the float `4.0` with its decimal point and the int `4` without. `NewStory` now decodes the story with `json.Decoder.UseNumber`, so a number written with a decimal point or an exponent is a `*FloatValue` and any other number is an `*IntValue`. This matches the reference runtimes and matters for output: `3 + 4.0` is the float `7.0` and prints as `7.0`, not `7`.
+
+Related behavior, also matching the reference runtimes:
+
+- **Floats are 32 bit.** A `*FloatValue` still stores a `float64`, but arithmetic is done at 32 bit precision and the result is stored as the `float64` with the same shortest decimal form (so `6 * 0.4 + 2` is `4.4`, not `4.400000095367432` and not `4.4000000000000004`).
+- **Floats print with a decimal point**, in the format of Java's `Float.toString` (`7.0`, `2.5`, `1.0E7`). The C# runtime prints the same value as `7`; the conformance suite is translated from the Java runtime, so that is the format used here.
+- **Ints are 32 bit** and wrap around on overflow.
+
+Saving and loading state still goes through `encoding/json` without this distinction, so the type erasure and the advice for external functions described above still hold for values that have been through a save.

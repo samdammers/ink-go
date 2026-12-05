@@ -1,7 +1,7 @@
 package ink
 
 import (
-	"fmt"
+	"math"
 	"sort"
 	"strings"
 )
@@ -157,58 +157,276 @@ func (lv *ListValue) IsTruthy() bool {
 	return len(lv.Value.Items) > 0
 }
 
-// Cast converts the list to a new type.
+// Cast converts the value to a new type, using the highest item in the list:
+// its value for a number, its full name for a string.
 func (lv *ListValue) Cast(newType ValueType) (Value, error) {
-	if newType == lv.GetValueType() {
-		return lv, nil
-	}
-
+	maxItem, maxValue := lv.Value.MaxItem()
 	switch newType {
+	case ValueTypeList:
+		return lv, nil
 	case ValueTypeInt:
-		// Max item value? Or empty 0 / 1?
-		// Ink logic: defined as Max Item Value if distinct, else...
-		// Simplified: If empty 0, else max value of items
-		maxVal := 0
-		first := true
-		for _, v := range lv.Value.Items {
-			if first || v > maxVal {
-				maxVal = v
-				first = false
-			}
-		}
-		if first { // empty
+		if maxItem.IsNull() {
 			return NewIntValue(0), nil
 		}
-		return NewIntValue(maxVal), nil
-
+		return NewIntValue(maxValue), nil
 	case ValueTypeFloat:
-		val, _ := lv.Cast(ValueTypeInt)
-		if iVal, ok := val.(*IntValue); ok {
-			return NewFloatValue(float64(iVal.Value)), nil
+		if maxItem.IsNull() {
+			return NewFloatValue(0), nil
 		}
-
+		return NewFloatValue(float64(maxValue)), nil
 	case ValueTypeString:
-		type itemPair struct {
-			k ListItem
-			v int
+		if maxItem.IsNull() {
+			return NewStringValue(""), nil
 		}
-		var sorted []itemPair
-		for k, v := range lv.Value.Items {
-			sorted = append(sorted, itemPair{k, v})
-		}
-		sort.Slice(sorted, func(i, j int) bool {
-			return sorted[i].v < sorted[j].v
-		})
+		return NewStringValue(maxItem.String()), nil
+	}
+	return nil, badCast(lv, newType)
+}
 
-		var sb strings.Builder
-		for i, pair := range sorted {
-			if i > 0 {
-				sb.WriteString(", ")
-			}
-			sb.WriteString(pair.k.ItemName)
+// String returns the names of the items in the list, in value order, as the
+// story prints a list.
+func (lv *ListValue) String() string {
+	return lv.Value.String()
+}
+
+// IsNull reports whether the item is the zero value, i.e. no item at all.
+func (i ListItem) IsNull() bool {
+	return i.OriginName == "" && i.ItemName == ""
+}
+
+// listEntry is an item of a list together with its value.
+type listEntry struct {
+	Item  ListItem
+	Value int
+}
+
+// orderedItems returns the items sorted by value, then by origin and name so
+// that the order is stable.
+func (il *List) orderedItems() []listEntry {
+	ordered := make([]listEntry, 0, len(il.Items))
+	for item, value := range il.Items {
+		ordered = append(ordered, listEntry{Item: item, Value: value})
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		a, b := ordered[i], ordered[j]
+		if a.Value != b.Value {
+			return a.Value < b.Value
 		}
-		return NewStringValue(sb.String()), nil
+		if a.Item.OriginName != b.Item.OriginName {
+			return a.Item.OriginName < b.Item.OriginName
+		}
+		return a.Item.ItemName < b.Item.ItemName
+	})
+	return ordered
+}
+
+// String returns the names of the items in the list in value order,
+// separated by ", ".
+func (il *List) String() string {
+	ordered := il.orderedItems()
+	names := make([]string, len(ordered))
+	for i, entry := range ordered {
+		names[i] = entry.Item.ItemName
+	}
+	return strings.Join(names, ", ")
+}
+
+// Count returns the number of items in the list.
+func (il *List) Count() int {
+	return len(il.Items)
+}
+
+// MaxItem returns the item with the highest value and that value. For an
+// empty list it returns the null item and 0.
+func (il *List) MaxItem() (ListItem, int) {
+	ordered := il.orderedItems()
+	if len(ordered) == 0 {
+		return ListItem{}, 0
+	}
+	// The first of several items that share the highest value
+	best := ordered[len(ordered)-1]
+	for i := len(ordered) - 2; i >= 0 && ordered[i].Value == best.Value; i-- {
+		best = ordered[i]
+	}
+	return best.Item, best.Value
+}
+
+// MinItem returns the item with the lowest value and that value. For an
+// empty list it returns the null item and 0.
+func (il *List) MinItem() (ListItem, int) {
+	ordered := il.orderedItems()
+	if len(ordered) == 0 {
+		return ListItem{}, 0
+	}
+	return ordered[0].Item, ordered[0].Value
+}
+
+// MaxAsList returns a list that holds only the highest item.
+func (il *List) MaxAsList() *List {
+	result := NewList()
+	if il.Count() > 0 {
+		result.Add(il.MaxItem())
+	}
+	return result
+}
+
+// MinAsList returns a list that holds only the lowest item.
+func (il *List) MinAsList() *List {
+	result := NewList()
+	if il.Count() > 0 {
+		result.Add(il.MinItem())
+	}
+	return result
+}
+
+// OriginOfMaxItem returns the definition that the highest item belongs to,
+// or nil if the list doesn't know its origins.
+func (il *List) OriginOfMaxItem() *ListDefinition {
+	maxItem, _ := il.MaxItem()
+	for _, origin := range il.Origins {
+		if origin.Name == maxItem.OriginName {
+			return origin
+		}
+	}
+	return nil
+}
+
+// ContainsList reports whether every item of other is in this list. It is
+// the ink "?" operator: false if either list is empty.
+func (il *List) ContainsList(other *List) bool {
+	if other.Count() == 0 || il.Count() == 0 {
+		return false
+	}
+	return il.Has(other)
+}
+
+// Equals reports whether both lists hold exactly the same items.
+func (il *List) Equals(other *List) bool {
+	if other == nil || other.Count() != il.Count() {
+		return false
+	}
+	return il.Has(other)
+}
+
+// GreaterThan reports whether every item in this list is greater than every
+// item in other.
+func (il *List) GreaterThan(other *List) bool {
+	if il.Count() == 0 {
+		return false
+	}
+	if other.Count() == 0 {
+		return true
+	}
+	_, minValue := il.MinItem()
+	_, otherMax := other.MaxItem()
+	return minValue > otherMax
+}
+
+// GreaterThanOrEquals reports whether the lowest and highest items of this
+// list are at least those of other.
+func (il *List) GreaterThanOrEquals(other *List) bool {
+	if il.Count() == 0 {
+		return false
+	}
+	if other.Count() == 0 {
+		return true
+	}
+	_, minValue := il.MinItem()
+	_, maxValue := il.MaxItem()
+	_, otherMin := other.MinItem()
+	_, otherMax := other.MaxItem()
+	return minValue >= otherMin && maxValue >= otherMax
+}
+
+// LessThan reports whether every item in this list is less than every item
+// in other.
+func (il *List) LessThan(other *List) bool {
+	if other.Count() == 0 {
+		return false
+	}
+	if il.Count() == 0 {
+		return true
+	}
+	_, maxValue := il.MaxItem()
+	_, otherMin := other.MinItem()
+	return maxValue < otherMin
+}
+
+// LessThanOrEquals reports whether the lowest and highest items of this list
+// are at most those of other.
+func (il *List) LessThanOrEquals(other *List) bool {
+	if other.Count() == 0 {
+		return false
+	}
+	if il.Count() == 0 {
+		return true
+	}
+	_, minValue := il.MinItem()
+	_, maxValue := il.MaxItem()
+	_, otherMin := other.MinItem()
+	_, otherMax := other.MaxItem()
+	return maxValue <= otherMax && minValue <= otherMin
+}
+
+// All returns a list of every item from the definitions that this list
+// originates from (LIST_ALL).
+func (il *List) All() *List {
+	result := NewList()
+	for _, origin := range il.Origins {
+		for name, value := range origin.Items {
+			result.Add(NewListItem(origin.Name, name), value)
+		}
+	}
+	return result
+}
+
+// Inverse returns the items from this list's origins that are not in the
+// list (LIST_INVERT).
+func (il *List) Inverse() *List {
+	result := NewList()
+	for _, origin := range il.Origins {
+		for name, value := range origin.Items {
+			item := NewListItem(origin.Name, name)
+			if !il.Contains(item) {
+				result.Add(item, value)
+			}
+		}
+	}
+	return result
+}
+
+// ListWithSubRange returns the items whose values lie between two bounds,
+// inclusive. Each bound is either an int or a *List, whose lowest (for the
+// minimum) or highest (for the maximum) item is used.
+func (il *List) ListWithSubRange(minBound, maxBound any) *List {
+	result := NewList()
+	if il.Count() == 0 {
+		return result
 	}
 
-	return nil, fmt.Errorf("cannot cast ListValue to %v", newType)
+	minValue, maxValue := 0, math.MaxInt32
+	switch bound := minBound.(type) {
+	case int:
+		minValue = bound
+	case *List:
+		if bound.Count() > 0 {
+			_, minValue = bound.MinItem()
+		}
+	}
+	switch bound := maxBound.(type) {
+	case int:
+		maxValue = bound
+	case *List:
+		if bound.Count() > 0 {
+			_, maxValue = bound.MaxItem()
+		}
+	}
+
+	result.Origins = append(result.Origins, il.Origins...)
+	for _, entry := range il.orderedItems() {
+		if entry.Value >= minValue && entry.Value <= maxValue {
+			result.Add(entry.Item, entry.Value)
+		}
+	}
+	return result
 }

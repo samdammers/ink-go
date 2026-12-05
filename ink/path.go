@@ -183,3 +183,19 @@ func (p *Path) PathByAppendingComponent(c Component) *Path {
 func ComponentToParent() Component {
 	return NewComponentWithName(ParentID)
 }
+
+// Equals reports whether two paths have the same components and relativity.
+func (p *Path) Equals(other *Path) bool {
+	if p == nil || other == nil {
+		return p == other
+	}
+	if len(p.Components) != len(other.Components) || p.IsRelative != other.IsRelative {
+		return false
+	}
+	for i := range p.Components {
+		if p.Components[i] != other.Components[i] {
+			return false
+		}
+	}
+	return true
+}

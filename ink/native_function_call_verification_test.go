@@ -39,9 +39,50 @@ func TestNativeFunctionMathVerification(t *testing.T) {
 		{"Mod Zero", "%", []RuntimeObject{NewIntValue(10), NewIntValue(0)}, "modulo by zero", true},
 
 		// Equality
-		{"Eq Ints", "==", []RuntimeObject{NewIntValue(5), NewIntValue(5)}, 1, false},
-		{"Neq Ints", "==", []RuntimeObject{NewIntValue(5), NewIntValue(6)}, 0, false},
-		{"Eq Mixed", "==", []RuntimeObject{NewIntValue(5), NewFloatValue(5.0)}, 1, false},
+		{"Eq Ints", "==", []RuntimeObject{NewIntValue(5), NewIntValue(5)}, true, false},
+		{"Neq Ints", "==", []RuntimeObject{NewIntValue(5), NewIntValue(6)}, false, false},
+		{"Eq Mixed", "==", []RuntimeObject{NewIntValue(5), NewFloatValue(5.0)}, true, false},
+		{"Neq Mixed", "!=", []RuntimeObject{NewIntValue(5), NewFloatValue(5.0)}, false, false},
+
+		// Comparison
+		{"Greater Ints", ">", []RuntimeObject{NewIntValue(6), NewIntValue(5)}, true, false},
+		{"Greater Mixed", ">", []RuntimeObject{NewFloatValue(5.5), NewIntValue(5)}, true, false},
+		{"Less Mixed", "<", []RuntimeObject{NewIntValue(5), NewFloatValue(5.5)}, true, false},
+		{"GreaterEq Ints", ">=", []RuntimeObject{NewIntValue(5), NewIntValue(5)}, true, false},
+		{"LessEq Floats", "<=", []RuntimeObject{NewFloatValue(5.5), NewFloatValue(5.0)}, false, false},
+
+		// Logic
+		{"And", "&&", []RuntimeObject{NewIntValue(1), NewIntValue(0)}, false, false},
+		{"Or", "||", []RuntimeObject{NewIntValue(1), NewIntValue(0)}, true, false},
+		{"Not", "!", []RuntimeObject{NewIntValue(0)}, true, false},
+		{"And Bools", "&&", []RuntimeObject{NewBoolValue(true), NewBoolValue(true)}, true, false},
+
+		// Unary and functions
+		{"Negate Int", "_", []RuntimeObject{NewIntValue(5)}, -5, false},
+		{"Negate Float", "_", []RuntimeObject{NewFloatValue(2.5)}, -2.5, false},
+		{"Min", "MIN", []RuntimeObject{NewIntValue(3), NewIntValue(7)}, 3, false},
+		{"Max Mixed", "MAX", []RuntimeObject{NewIntValue(3), NewFloatValue(7.5)}, 7.5, false},
+		{"Pow Ints gives float", "POW", []RuntimeObject{NewIntValue(2), NewIntValue(3)}, 8.0, false},
+		{"Floor", "FLOOR", []RuntimeObject{NewFloatValue(2.5)}, 2.0, false},
+		{"Ceiling", "CEILING", []RuntimeObject{NewFloatValue(2.5)}, 3.0, false},
+		{"Int", "INT", []RuntimeObject{NewFloatValue(2.9)}, 2, false},
+		{"Float", "FLOAT", []RuntimeObject{NewIntValue(2)}, 2.0, false},
+
+		// 32 bit numbers, as in the reference runtimes
+		{"Float arithmetic is 32 bit", "+", []RuntimeObject{NewFloatValue(2.4), NewIntValue(2)}, 4.4, false},
+		{"Int overflow wraps", "+", []RuntimeObject{NewIntValue(2147483647), NewIntValue(1)}, -2147483648, false},
+
+		// Strings
+		{"Concat", "+", []RuntimeObject{NewStringValue("a"), NewStringValue("b")}, "ab", false},
+		{"Concat Mixed", "+", []RuntimeObject{NewStringValue("n: "), NewIntValue(1)}, "n: 1", false},
+		{"Concat Float", "+", []RuntimeObject{NewStringValue("n: "), NewFloatValue(7)}, "n: 7.0", false},
+		{"Eq Strings", "==", []RuntimeObject{NewStringValue("a"), NewStringValue("a")}, true, false},
+		{"Has String", "?", []RuntimeObject{NewStringValue("hello"), NewStringValue("ell")}, true, false},
+		{"Hasnt String", "!?", []RuntimeObject{NewStringValue("hello"), NewStringValue("ell")}, false, false},
+
+		// Errors
+		{"Void operand", "+", []RuntimeObject{NewIntValue(1), NewVoid()}, "void value", true},
+		{"Unsupported for type", "-", []RuntimeObject{NewStringValue("a"), NewStringValue("b")}, "Cannot perform", true},
 	}
 
 	for _, tt := range tests {
@@ -76,6 +117,14 @@ func TestNativeFunctionMathVerification(t *testing.T) {
 					}
 				} else {
 					t.Errorf("got FloatValue, want %T", tt.want)
+				}
+			case *BoolValue:
+				if v.Value != tt.want {
+					t.Errorf("got %v, want %v", v.Value, tt.want)
+				}
+			case *StringValue:
+				if v.Value != tt.want {
+					t.Errorf("got %q, want %q", v.Value, tt.want)
 				}
 			default:
 				t.Errorf("unexpected return type: %T", got)
