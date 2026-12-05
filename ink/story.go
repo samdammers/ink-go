@@ -1055,13 +1055,14 @@ var controlCommandHandlers = map[CommandType]func(s *Story, command *ControlComm
 	// Force flow to end completely
 	CommandTypeEnd: func(s *Story, _ *ControlCommand) { s.state.ForceEnd() },
 
+	CommandTypeListFromInt: (*Story).listFromInt,
+	CommandTypeListRange:   (*Story).listRange,
+	CommandTypeListRandom:  (*Story).listRandom,
+
 	// Stories that use these load, but can't be run correctly yet. Say so
 	// rather than carry on and produce the wrong text.
-	CommandTypeListFromInt: (*Story).unsupportedCommand,
-	CommandTypeListRange:   (*Story).unsupportedCommand,
-	CommandTypeListRandom:  (*Story).unsupportedCommand,
-	CommandTypeBeginTag:    (*Story).unsupportedCommand,
-	CommandTypeEndTag:      (*Story).unsupportedCommand,
+	CommandTypeBeginTag: (*Story).unsupportedCommand,
+	CommandTypeEndTag:   (*Story).unsupportedCommand,
 }
 
 func (s *Story) unsupportedCommand(command *ControlCommand) {
@@ -1269,6 +1270,90 @@ func (s *Story) nextSequenceShuffleIndex() int {
 			return chosenIndex
 		}
 	}
+}
+
+// listFromInt makes a list of the one item that has a given value in a list
+// definition, e.g. "Colors(2)". The list is empty if no item has it.
+func (s *Story) listFromInt(_ *ControlCommand) {
+	intVal, intOK := s.state.PopEvaluationStack().(*IntValue)
+	listNameVal, nameOK := s.state.PopEvaluationStack().(*StringValue)
+	if !intOK || !nameOK {
+		s.addError("Passed non-integer when creating a list element from a numerical value.")
+		return
+	}
+
+	definition, found := s.ListDefinitions.Lists[listNameVal.Value]
+	if !found {
+		s.addError("Failed to find List called " + listNameVal.Value)
+		return
+	}
+
+	result := NewList()
+	if item, ok := definition.ItemWithValue(intVal.Value); ok {
+		result.Add(item, intVal.Value)
+	}
+	s.state.PushEvaluationStack(NewListValue(result))
+}
+
+// listRangeBound turns a parameter of LIST_RANGE into what
+// List.ListWithSubRange takes: an int or a list.
+func listRangeBound(obj RuntimeObject) (any, bool) {
+	switch bound := obj.(type) {
+	case *IntValue:
+		return bound.Value, true
+	case *ListValue:
+		return bound.Value, true
+	case Value:
+		// Any other value is allowed, and doesn't limit the range
+		return nil, true
+	}
+	return nil, false
+}
+
+// listRange implements LIST_RANGE(list, min, max).
+func (s *Story) listRange(_ *ControlCommand) {
+	maxBound, maxOK := listRangeBound(s.state.PopEvaluationStack())
+	minBound, minOK := listRangeBound(s.state.PopEvaluationStack())
+	targetList, listOK := s.state.PopEvaluationStack().(*ListValue)
+	if !listOK || !minOK || !maxOK {
+		s.addError("Expected List, minimum and maximum for LIST_RANGE")
+		return
+	}
+
+	result := targetList.Value.ListWithSubRange(minBound, maxBound)
+	s.state.PushEvaluationStack(NewListValue(result))
+}
+
+// listRandom implements LIST_RANDOM(list): a list of one item picked from
+// the given list.
+//
+// The reference runtimes pick from the list in the order that their hash
+// tables happen to hold the items, and so don't agree with each other. Here
+// the items are taken in order of value, which is at least the same on every
+// run and every machine.
+func (s *Story) listRandom(_ *ControlCommand) {
+	listVal, ok := s.state.PopEvaluationStack().(*ListValue)
+	if !ok {
+		s.addError("Expected list for LIST_RANDOM")
+		return
+	}
+
+	// List was empty: return empty list
+	result := NewList()
+	if items := listVal.Value.orderedItems(); len(items) > 0 {
+		// Generate a random index for the element to take
+		resultSeed := s.state.StorySeed + s.state.PreviousRandom
+		nextRandom := newJavaRandom(resultSeed).nextPositiveInt()
+		randomItem := items[nextRandom%len(items)]
+
+		// Origin list is simply the origin of the one element
+		result.SetInitialOriginNames([]string{randomItem.Item.OriginName})
+		result.Add(randomItem.Item, randomItem.Value)
+
+		s.state.PreviousRandom = nextRandom
+	}
+
+	s.state.PushEvaluationStack(NewListValue(result))
 }
 
 // done implements "-> DONE": it ends the current thread, or stops the flow

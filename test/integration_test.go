@@ -14,7 +14,8 @@ func TestVictoryLap(t *testing.T) {
 
 	// 1. The Complex JSON (Simulated Compilation)
 	// Story:
-	// - Starts with 0 gold.
+	// - Starts with 0 gold and an empty inventory (the "global decl" section,
+	//   which the compiler writes for VAR declarations).
 	// - Calls External Function 'pow(10, 2)' to set gold to 100.
 	// - Adds 'Sword' to Inventory (List).
 	// - Enters a Tunnel ('shop').
@@ -29,7 +30,9 @@ func TestVictoryLap(t *testing.T) {
              "ev", {"list": {"Inventory": "Sword"}}, {"VAR=": "inv", "re": true}, "/ev",
              "->t-> shop", "^End. ", "done", 
              {"shop": ["^In Shop. ", "ev", {"VAR?": "inv"}, "out", "/ev", "\n", "->->", "done"]}
-            ]
+            ],
+            "done",
+            {"global decl": ["ev", 0, {"VAR=": "gold"}, {"list": {}, "origins": ["Inventory"]}, {"VAR=": "inv"}, "/ev", "end", null]}
         ],
         "listDefs": {"Inventory": {"Sword": 1, "Shield": 2}}
     }`
