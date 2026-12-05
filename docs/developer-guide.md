@@ -85,3 +85,14 @@ Since the engine runtime is a tight loop (`step()`), debugging can be verbose.
 
 1.  **Porting**: If porting a feature from C#, start by finding the equivalent class in the C# source (e.g., `Story.cs`).
 2.  **DTOs**: If existing state fields change, **you must update `persistence_dto.go`**. Adding a field to `StoryState` without adding it to the DTO means it won't be saved!
+
+## Releasing
+
+Versions, tags and the changelog are produced by [release-please](https://github.com/googleapis/release-please) from the commit messages on `main`. Nobody tags by hand.
+
+- Each push to `main` updates a pull request named `chore(main): release X.Y.Z`. It holds the next version number and the new `CHANGELOG.md` entries.
+- Merging that pull request creates the `vX.Y.Z` tag and the GitHub release. Until then nothing is tagged.
+- The version is worked out from the [Conventional Commits](https://www.conventionalcommits.org/) types since the last release: `fix:` gives a patch release, `feat:` a minor one, and a `!` after the type or a `BREAKING CHANGE:` footer a major one. `docs:`, `test:`, `chore:` and `ci:` commits do not cause a release.
+- Pull requests are squash-merged, so the pull request **title** becomes the commit message. That title is what has to follow the convention.
+- When `develop` is merged into `main`, use **Rebase and merge**. A squash would turn every change on `develop` into one commit and the changelog into one line.
+- A major version needs more than a commit marker: Go requires the module path to end in `/v2` (and so on) from v2.0.0, and release-please does not rename the module. Change the path in `go.mod` and the imports in the same release.

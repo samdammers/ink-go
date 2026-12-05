@@ -1,0 +1,24 @@
+name: Release
+
+# Keeps a "release" pull request open on main with the next version and the
+# changelog, worked out from the commit messages since the last release.
+# Merging that pull request creates the tag and the GitHub release.
+on:
+  push:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # push the release branch, create the tag and the release
+      pull-requests: write   # open and update the release pull request
+      issues: write          # create the labels that track the release pull request
+    steps:
+    - uses: googleapis/release-please-action@v5
+      with:
+        config-file: release-please-config.json
+        manifest-file: .release-please-manifest.json
