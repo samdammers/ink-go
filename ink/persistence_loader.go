@@ -96,7 +96,6 @@ func (s *Story) restoreStoryState(dto *StoryStateDto) error {
 	// Set Current Flow
 	if currFlow, ok := s.state.NamedFlows[dto.CurrentFlowName]; ok {
 		s.state.CurrentFlow = currFlow
-		s.state.CurrentChoices = currFlow.CurrentChoices
 	} else {
 		// Default fallback if not found? Should generally exist.
 		// If explicit "DEFAULT_FLOW" is missing, we might need to create it?

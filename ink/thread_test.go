@@ -100,12 +100,12 @@ func TestSimultaneousChoices(t *testing.T) {
 			"threadQuest": [
 				"ev", "str", "^Check Objectives", "/str", "/ev", {"*": ".^.c-0", "flg": 20},
 				"\n", "done",
-				{"c-0": ["^Objectives Checked.", "done"]}
+				{"c-0": ["^Objectives Checked.", "done", {"#f": 5}]}
 			],
 			"threadDialog": [
 				"ev", "str", "^Say Hello", "/str", "/ev", {"*": ".^.c-0", "flg": 20},
 				"\n", "done",
-				{"c-0": ["^Hello said.", "done"]}
+				{"c-0": ["^Hello said.", "done", {"#f": 5}]}
 			]
 		}
 	], "inkVersion": 21}`
