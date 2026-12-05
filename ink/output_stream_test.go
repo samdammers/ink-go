@@ -40,21 +40,24 @@ func TestTrySplittingHeadTailWhitespace(t *testing.T) {
 
 func TestCalculateNewlineOutputStateChange(t *testing.T) {
 	tests := []struct {
-		name string
-		prev string
-		curr string
-		want outputStateChange
+		name     string
+		prev     string
+		curr     string
+		prevTags int
+		currTags int
+		want     outputStateChange
 	}{
-		{"nothing added", "Hello.\n", "Hello.\n", outputNoChange},
-		{"only whitespace added", "Hello.\n", "Hello.\n  \t", outputNoChange},
-		{"text added after the line break", "Hello.\n", "Hello.\nWorld", outputExtendedBeyondNewline},
-		{"glue removed the line break", "Hello.\n", "Hello. World", outputNewlineRemoved},
-		{"text shrank", "Hello.\n", "Hello.", outputNewlineRemoved},
+		{"nothing added", "Hello.\n", "Hello.\n", 0, 0, outputNoChange},
+		{"only whitespace added", "Hello.\n", "Hello.\n  \t", 0, 0, outputNoChange},
+		{"text added after the line break", "Hello.\n", "Hello.\nWorld", 0, 0, outputExtendedBeyondNewline},
+		{"glue removed the line break", "Hello.\n", "Hello. World", 0, 0, outputNewlineRemoved},
+		{"text shrank", "Hello.\n", "Hello.", 0, 0, outputNewlineRemoved},
+		{"tag added after the line break", "Hello.\n", "Hello.\n", 1, 2, outputExtendedBeyondNewline},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := calculateNewlineOutputStateChange(tt.prev, tt.curr); got != tt.want {
+			if got := calculateNewlineOutputStateChange(tt.prev, tt.curr, tt.prevTags, tt.currTags); got != tt.want {
 				t.Errorf("got %v, want %v", got, tt.want)
 			}
 		})

@@ -233,6 +233,63 @@ func (s *Story) CurrentText() string {
 	return s.state.CurrentText()
 }
 
+// GetCurrentTags returns the tags of the line that Continue produced, e.g.
+// "red" for the line "A red sequence. # red".
+func (s *Story) GetCurrentTags() []string {
+	return s.state.GetCurrentTags()
+}
+
+// GetGlobalTags returns the tags at the very top of the story, which
+// usually describe it as a whole (e.g. "author: Joe").
+func (s *Story) GetGlobalTags() ([]string, error) {
+	return s.TagsForContentAtPath("")
+}
+
+// TagsForContentAtPath returns the tags at the start of a knot or stitch,
+// e.g. "knot" or "knot.stitch", without running the story. Only tags that
+// are plain text can be read this way.
+func (s *Story) TagsForContentAtPath(path string) ([]string, error) {
+	// Expected to be global story, knot or stitch
+	flowContainer := s.containerAtPath(NewPathFromString(path))
+	if flowContainer == nil {
+		return nil, fmt.Errorf("content not found at path: %s", path)
+	}
+	for len(flowContainer.Content) > 0 {
+		firstContent, ok := flowContainer.Content[0].(*Container)
+		if !ok {
+			break
+		}
+		flowContainer = firstContent
+	}
+
+	// Any initial tag objects count as the "main tags" associated with that
+	// story/knot/stitch
+	var tags []string
+	inTag := false
+	for _, content := range flowContainer.Content {
+		command, isCommand := content.(*ControlCommand)
+		switch {
+		case isCommand && command.CommandType == CommandTypeBeginTag:
+			inTag = true
+		case isCommand && command.CommandType == CommandTypeEndTag:
+			inTag = false
+		case inTag:
+			text, isText := content.(*StringValue)
+			if !isText {
+				return nil, errors.New("tag contained non-text content. Only plain text is allowed when using " +
+					"GetGlobalTags or TagsForContentAtPath. If you want to evaluate dynamic content, you need " +
+					"to use Continue")
+			}
+			tags = append(tags, text.Value)
+		default:
+			// Any other content - we're done. We only recognize initial
+			// text-only tags
+			return tags, nil
+		}
+	}
+	return tags, nil
+}
+
 // outputStateChange describes what has happened to the output since the
 // story last reached the end of a line.
 type outputStateChange int
@@ -331,8 +388,11 @@ func (s *Story) continueSingleStep() (bool, error) {
 	// We previously found a newline, but were we just double checking that
 	// it wouldn't immediately be removed by glue?
 	if s.stateSnapshotAtLastNewline != nil {
+		// Has proper text or a tag been added? Then we know that the newline
+		// that was previously added is definitely the end of the line.
 		change := calculateNewlineOutputStateChange(
-			s.stateSnapshotAtLastNewline.CurrentText(), s.state.CurrentText())
+			s.stateSnapshotAtLastNewline.CurrentText(), s.state.CurrentText(),
+			len(s.stateSnapshotAtLastNewline.GetCurrentTags()), len(s.state.GetCurrentTags()))
 
 		switch change {
 		case outputExtendedBeyondNewline:
@@ -369,19 +429,24 @@ func (s *Story) continueSingleStep() (bool, error) {
 	return false, nil
 }
 
-// calculateNewlineOutputStateChange compares the text at the last line break
-// with the text now.
-func calculateNewlineOutputStateChange(prevText, currText string) outputStateChange {
+// calculateNewlineOutputStateChange compares the text and the number of tags
+// at the last line break with what there is now.
+func calculateNewlineOutputStateChange(prevText, currText string, prevTagCount, currTagCount int) outputStateChange {
 	// Simple case: nothing's changed, and we still have a newline at the end
 	// of the current content
 	newlineStillExists := len(currText) >= len(prevText) && prevText != "" && currText[len(prevText)-1] == '\n'
-	if len(prevText) == len(currText) && newlineStillExists {
+	if prevTagCount == currTagCount && len(prevText) == len(currText) && newlineStillExists {
 		return outputNoChange
 	}
 
 	// Old newline has been removed, it wasn't the end of the line after all
 	if !newlineStillExists {
 		return outputNewlineRemoved
+	}
+
+	// Tag added - definitely the start of a new line
+	if currTagCount > prevTagCount {
+		return outputExtendedBeyondNewline
 	}
 
 	// There must be new content - check whether it's just whitespace
@@ -1058,15 +1123,62 @@ var controlCommandHandlers = map[CommandType]func(s *Story, command *ControlComm
 	CommandTypeListFromInt: (*Story).listFromInt,
 	CommandTypeListRange:   (*Story).listRange,
 	CommandTypeListRandom:  (*Story).listRandom,
-
-	// Stories that use these load, but can't be run correctly yet. Say so
-	// rather than carry on and produce the wrong text.
-	CommandTypeBeginTag: (*Story).unsupportedCommand,
-	CommandTypeEndTag:   (*Story).unsupportedCommand,
+	CommandTypeBeginTag:    func(s *Story, command *ControlCommand) { s.state.PushToOutputStream(command) },
+	CommandTypeEndTag:      (*Story).endTag,
 }
 
-func (s *Story) unsupportedCommand(command *ControlCommand) {
-	s.addError(fmt.Sprintf("the control command '%s' is not supported by this runtime yet", command.CommandType))
+// endTag finishes a tag that was started with BeginTag. It has two modes:
+// when in string evaluation (for choices), and normal.
+//
+// The only way to have an EndTag in the middle of string evaluation is if
+// the text for a choice is being generated, such as:
+//
+//   - choice # tag
+//
+// In that case the ink is run twice: first to generate the choice text, with
+// string evaluation on, and again after the choice is chosen, when it isn't.
+// Tags can't be written inside strings by hand, so in string evaluation the
+// tag must be part of choice content. It is pushed onto the evaluation stack
+// in the same way as the string for the choice content, where the next choice
+// point picks it up.
+func (s *Story) endTag(command *ControlCommand) {
+	// Otherwise! Simply push EndTag, so that in the output stream we have a
+	// structure of: [BeginTag, "the tag content", EndTag]
+	if !s.state.InStringEvaluation() {
+		s.state.PushToOutputStream(command)
+		return
+	}
+
+	stream := s.state.GetOutputStream()
+	var parts []string
+	outputCountConsumed := 0
+
+collect:
+	for i := len(stream) - 1; i >= 0; i-- {
+		outputCountConsumed++
+
+		switch content := stream[i].(type) {
+		case *ControlCommand:
+			if content.CommandType != CommandTypeBeginTag {
+				s.addError("Unexpected ControlCommand while extracting tag from choice")
+				return
+			}
+			break collect
+		case *StringValue:
+			parts = append(parts, content.Value)
+		}
+	}
+
+	// Consume the content that was produced for this string
+	s.state.PopFromOutputStream(outputCountConsumed)
+
+	// The parts were collected back to front
+	var sb strings.Builder
+	for i := len(parts) - 1; i >= 0; i-- {
+		sb.WriteString(parts[i])
+	}
+
+	s.state.PushEvaluationStack(NewTag(cleanOutputWhitespace(sb.String())))
 }
 
 // evalOutput moves the value on top of the evaluation stack to the output

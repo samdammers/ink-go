@@ -292,3 +292,44 @@ func setVariable(t *testing.T, story *ink.Story, name string, value any) {
 		t.Fatalf("GetVariablesState().Set(%q, %#v): %v", name, value, err)
 	}
 }
+
+// getGlobalTags is Java's story.getGlobalTags().
+func getGlobalTags(t *testing.T, story *ink.Story) []string {
+	t.Helper()
+
+	tags, err := story.GetGlobalTags()
+	if err != nil {
+		t.Fatalf("GetGlobalTags: %v", err)
+	}
+
+	return tags
+}
+
+// tagsForContentAtPath is Java's story.tagsForContentAtPath(path).
+func tagsForContentAtPath(t *testing.T, story *ink.Story, path string) []string {
+	t.Helper()
+
+	tags, err := story.TagsForContentAtPath(path)
+	if err != nil {
+		t.Fatalf("TagsForContentAtPath(%q): %v", path, err)
+	}
+
+	return tags
+}
+
+// assertArrayEquals is Assert.assertArrayEquals(expected, list.toArray()).
+func assertArrayEquals(t *testing.T, expected, actual []string) {
+	t.Helper()
+
+	if len(expected) != len(actual) {
+		t.Errorf("array lengths differ: expected %#v, got %#v", expected, actual)
+		return
+	}
+
+	for i := range expected {
+		if expected[i] != actual[i] {
+			t.Errorf("arrays first differ at element %d: expected %#v, got %#v", i, expected, actual)
+			return
+		}
+	}
+}
