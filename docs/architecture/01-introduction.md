@@ -1,10 +1,10 @@
-# Introduction to go-ink Architecture
+# Introduction to ink-go Architecture
 
-Welcome to the `go-ink` project! This document provides a high-level overview of the engine's architecture, designed to help new contributors understand how the pieces fit together.
+Welcome to the `ink-go` project! This document provides a high-level overview of the engine's architecture, designed to help new contributors understand how the pieces fit together.
 
-## What is go-ink?
+## What is ink-go?
 
-`go-ink` is a Go port of the **Ink Runtime**. Ink is a narrative scripting language created by Inkle Studios.
+`ink-go` is a Go port of the **Ink Runtime**. Ink is a narrative scripting language created by Inkle Studios.
 
 - **Ink Compiler**: (Not part of this project) Converts `.ink` text files into an intermediate `.ink.json` format.
 - **Ink Runtime**: (This project) Loads that JSON and "plays" the story, handling logic, variables, text generation, and choices.

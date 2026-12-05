@@ -1,6 +1,6 @@
 # Glossary: Ink Concepts to Go Code
 
-This document maps the narrative terminology used by Ink writers to the specific Go types and structures used in `go-ink`.
+This document maps the narrative terminology used by Ink writers to the specific Go types and structures used in `ink-go`.
 
 ## Narrative Structure
 
