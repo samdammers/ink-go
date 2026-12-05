@@ -32,10 +32,4 @@ func runSpec(t *testing.T, name string, spec func(t *testing.T)) {
 
 // knownGaps lists the specs that the runtime does not pass yet, with what is
 // known about why. An entry must be removed when its spec starts to pass.
-var knownGaps = map[string]string{
-	"TestListSpec/testMoreListOperations":             "the ListFromInt command is not implemented",
-	"TestListSpec/testEmptyListOrigin":                "lists do not keep track of the list definitions they originate from",
-	"TestListSpec/testEmptyListOriginAfterAssignment": "lists do not keep track of the list definitions they originate from",
-	"TestListSpec/testListRange":                      "LIST_RANGE is not implemented",
-	"TestListSpec/testMoreListOperations2":            "LIST_RANGE and LIST_RANDOM are not implemented",
-}
+var knownGaps = map[string]string{}

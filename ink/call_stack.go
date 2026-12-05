@@ -161,6 +161,8 @@ func (cs *CallStack) SetTemporaryVariable(name string, value RuntimeObject, decl
 		}
 	}
 
+	retainListOriginsForAssignment(contextElement.TemporaryVariables[name], value)
+
 	contextElement.TemporaryVariables[name] = value
 	return nil
 }

@@ -343,6 +343,23 @@ func parseDivert(jMap map[string]any) (RuntimeObject, bool) {
 	return div, true
 }
 
+// parseListOriginNames reads the "origins" of a list: the names of the list
+// definitions that it belongs to, which the compiler writes for a list that
+// has no items to tell. It returns nil if there are none.
+func parseListOriginNames(jMap map[string]any) []string {
+	origins, ok := jMap["origins"].([]any)
+	if !ok {
+		return nil
+	}
+	names := make([]string, 0, len(origins))
+	for _, origin := range origins {
+		if name, ok := origin.(string); ok {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 func parseList(jMap map[string]any) (RuntimeObject, bool) {
 	if v, ok := jMap["list"]; ok {
 		if listMap, ok := v.(map[string]any); ok {
@@ -367,6 +384,7 @@ func parseList(jMap map[string]any) (RuntimeObject, bool) {
 				}
 				inkList.Add(NewListItem(originName, itemName), itemVal)
 			}
+			inkList.SetInitialOriginNames(parseListOriginNames(jMap))
 			return NewListValue(inkList), true
 		}
 	}

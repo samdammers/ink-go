@@ -171,7 +171,31 @@ func (ss *StoryState) SetInExpressionEvaluation(active bool) {
 
 // PushEvaluationStack pushes an object to the evaluation stack.
 func (ss *StoryState) PushEvaluationStack(obj RuntimeObject) {
+	// Include metadata about the origin list for list values when they're
+	// used, so that lower level functions can make use of the origin list to
+	// get related items, or make comparisons with the integer values etc.
+	if listValue, ok := obj.(*ListValue); ok {
+		ss.resolveListOrigins(listValue.Value)
+	}
+
 	ss.EvaluationStack = append(ss.EvaluationStack, obj)
+}
+
+// resolveListOrigins looks up the list definitions that a list belongs to.
+func (ss *StoryState) resolveListOrigins(list *List) {
+	names := list.OriginNames()
+	if names == nil {
+		return
+	}
+
+	definitions := ss.Story.GetListDefinitions()
+	origins := make([]*ListDefinition, 0, len(names))
+	for _, name := range names {
+		if def, ok := definitions.Lists[name]; ok {
+			origins = append(origins, def)
+		}
+	}
+	list.Origins = origins
 }
 
 // PopEvaluationStack pops an object from the evaluation stack.

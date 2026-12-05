@@ -291,11 +291,7 @@ func inkListToDto(l *ListValue) map[string]interface{} {
 	}
 
 	// Origins if list is empty
-	if len(rawList.Items) == 0 && len(rawList.Origins) > 0 {
-		names := make([]string, len(rawList.Origins))
-		for i, o := range rawList.Origins {
-			names[i] = o.Name
-		}
+	if names := rawList.OriginNames(); len(rawList.Items) == 0 && len(names) > 0 {
 		res["origins"] = names
 	}
 

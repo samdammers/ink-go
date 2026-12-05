@@ -38,8 +38,52 @@ func NewListItem(originName, itemName string) ListItem {
 // Note: In C#, currently supported underlying type is int.
 type List struct {
 	Items map[ListItem]int
-	// Origins of the list items (definitions)
+	// Origins of the list items (definitions). The story fills this in from
+	// OriginNames when the list is used in an expression.
 	Origins []*ListDefinition
+	// originNames is what the list knows about where it came from when it has
+	// no items to tell. See OriginNames.
+	originNames []string
+}
+
+// OriginNames returns the names of the list definitions that this list
+// belongs to. They come from the list's items; an empty list has none, so it
+// reports the names it was given when it was created or assigned to a
+// variable that held a list before. That is what lets LIST_ALL and
+// LIST_INVERT work on an empty list.
+func (il *List) OriginNames() []string {
+	if len(il.Items) > 0 {
+		seen := make(map[string]bool)
+		names := make([]string, 0, 1)
+		for _, entry := range il.orderedItems() {
+			if name := entry.Item.OriginName; !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+		il.originNames = names
+	}
+	return il.originNames
+}
+
+// SetInitialOriginNames tells the list which list definitions it belongs to,
+// for as long as it has no items.
+func (il *List) SetInitialOriginNames(names []string) {
+	if names == nil {
+		il.originNames = nil
+		return
+	}
+	il.originNames = append([]string(nil), names...)
+}
+
+// retainListOriginsForAssignment keeps the origins of a list variable when
+// the empty list is assigned to it.
+func retainListOriginsForAssignment(oldValue, newValue RuntimeObject) {
+	oldList, oldOK := oldValue.(*ListValue)
+	newList, newOK := newValue.(*ListValue)
+	if oldOK && newOK && newList.Value.Count() == 0 {
+		newList.Value.SetInitialOriginNames(oldList.Value.OriginNames())
+	}
 }
 
 // NewList creates a new empty List.
@@ -92,7 +136,7 @@ func (il *List) Union(other *List) *List {
 		}
 	}
 
-	return &List{Items: newItems, Origins: newOrigins}
+	return &List{Items: newItems, Origins: newOrigins, originNames: append([]string(nil), il.originNames...)}
 }
 
 // Subtract returns a new List with items from the second list removed from the first.
@@ -109,7 +153,7 @@ func (il *List) Subtract(other *List) *List {
 	newOrigins := make([]*ListDefinition, len(il.Origins))
 	copy(newOrigins, il.Origins)
 
-	return &List{Items: newItems, Origins: newOrigins}
+	return &List{Items: newItems, Origins: newOrigins, originNames: append([]string(nil), il.originNames...)}
 }
 
 // Intersect returns a new List with items present in both lists.
@@ -120,7 +164,7 @@ func (il *List) Intersect(other *List) *List {
 			newItems[k] = v
 		}
 	}
-	return &List{Items: newItems, Origins: il.Origins}
+	return &List{Items: newItems, Origins: make([]*ListDefinition, 0)}
 }
 
 // Has returns true if this list contains all items from the other list.
@@ -422,6 +466,7 @@ func (il *List) ListWithSubRange(minBound, maxBound any) *List {
 		}
 	}
 
+	result.SetInitialOriginNames(il.OriginNames())
 	result.Origins = append(result.Origins, il.Origins...)
 	for _, entry := range il.orderedItems() {
 		if entry.Value >= minValue && entry.Value <= maxValue {

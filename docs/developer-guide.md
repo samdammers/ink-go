@@ -43,7 +43,9 @@ This is the most critical suite. It is a translation of the conformance tests of
 - The expected output is copied from the Java tests, not derived from this runtime.
 - The Java tests compile `inkfiles/<area>/<name>.ink`; the Go tests load the precompiled `test/testdata/<area>/<name>.ink.json` that sits next to the same source. A few sources have no compiled fixture, and those specs are skipped.
 
-**Known gaps.** The runtime does not pass every spec yet. The ones it fails are listed, with the reason, in `knownGaps` in `test/conformance_gaps_test.go`, and are skipped so that the build stays green while the gap stays visible:
+**Known gaps.** A spec that the runtime does not pass is listed, with the reason, in `knownGaps` in `test/conformance_gaps_test.go`, and is skipped so that the build stays green while the gap stays visible. The list is empty at present: every spec in the suite passes.
+
+The suite does not yet hold the upstream specs for tags, for multiple flows, or for parts of the API that games call (evaluating an ink function, observing variables), because the runtime does not have those features yet. They are added along with the features.
 
 ```bash
 # What passes and what is skipped, with reasons
