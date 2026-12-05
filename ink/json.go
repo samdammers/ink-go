@@ -1,6 +1,7 @@
 package ink
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -8,8 +9,25 @@ import (
 // JTokenToRuntimeObject converts a JSON token (any) into a RuntimeObject.
 func JTokenToRuntimeObject(token any) (RuntimeObject, error) {
 	switch v := token.(type) {
+	case json.Number:
+		// A number written with a decimal point or an exponent is a float, even
+		// if it is whole ("4.0"); anything else is an int. This needs the JSON to
+		// be decoded with json.Decoder.UseNumber, as NewStory does.
+		if strings.ContainsAny(v.String(), ".eE") {
+			f, err := v.Float64()
+			if err != nil {
+				return nil, fmt.Errorf("invalid number %q: %w", v.String(), err)
+			}
+			return NewFloatValue(f), nil
+		}
+		i, err := v.Int64()
+		if err != nil {
+			return nil, fmt.Errorf("invalid number %q: %w", v.String(), err)
+		}
+		return NewIntValue(wrapInt32(int(i))), nil
 	case float64:
-		// Convert to int if strictly integer, to match Ink C# behavior which preserves Int types
+		// Only seen when the caller decoded the JSON without UseNumber, in which
+		// case "4.0" and "4" can no longer be told apart.
 		if v == float64(int(v)) {
 			return NewIntValue(int(v)), nil
 		}
@@ -139,7 +157,7 @@ func jStringToRuntimeObject(v string) (RuntimeObject, error) {
 	}
 
 	// Native functions
-	if NativeFunctionCallNumberOfParameters(v) > 0 || v == NativeFunctionCallNegate || v == NativeFunctionCallNot || v == NativeFunctionCallInt || v == NativeFunctionCallFloat {
+	if NativeFunctionCallExists(v) {
 		return NewNativeFunctionCall(v), nil
 	}
 
@@ -171,35 +189,43 @@ func parseDivertShorthand(v string) (RuntimeObject, bool) {
 }
 
 func parseControlCommand(v string) (RuntimeObject, bool) {
-	switch v {
-	case "done":
-		return NewControlCommand(CommandTypeDone), true
-	case "ev":
-		return NewControlCommand(CommandTypeEvalStart), true
-	case "/ev":
-		return NewControlCommand(CommandTypeEvalEnd), true
-	case "out":
-		return NewControlCommand(CommandTypeEvalOutput), true
-	case "pop":
-		return NewControlCommand(CommandTypePopEvaluatedValue), true
-	case "du":
-		return NewControlCommand(CommandTypeDuplicate), true
-	case "str":
-		return NewControlCommand(CommandTypeBeginString), true
-	case "/str":
-		return NewControlCommand(CommandTypeEndString), true
-	case noOpCommandString:
-		return NewControlCommand(CommandTypeNoOp), true
-	case "thread":
-		return NewControlCommand(CommandTypeStartThread), true
-	case "->->":
-		return NewControlCommand(CommandTypePopTunnel), true
-	case VoidName:
+	if v == VoidName {
 		return NewVoid(), true
-	case "end":
-		return NewControlCommand(CommandTypeEnd), true
+	}
+	if cmd, ok := controlCommandTokens[v]; ok {
+		return NewControlCommand(cmd), true
 	}
 	return nil, false
+}
+
+// controlCommandTokens maps the tokens used in compiled ink JSON to commands.
+var controlCommandTokens = map[string]CommandType{
+	"ev":              CommandTypeEvalStart,
+	"out":             CommandTypeEvalOutput,
+	"/ev":             CommandTypeEvalEnd,
+	"du":              CommandTypeDuplicate,
+	"pop":             CommandTypePopEvaluatedValue,
+	"~ret":            CommandTypePopFunction,
+	"->->":            CommandTypePopTunnel,
+	"str":             CommandTypeBeginString,
+	"/str":            CommandTypeEndString,
+	noOpCommandString: CommandTypeNoOp,
+	"choiceCnt":       CommandTypeChoiceCount,
+	"turn":            CommandTypeTurns,
+	"turns":           CommandTypeTurnsSince,
+	"readc":           CommandTypeReadCount,
+	"rnd":             CommandTypeRandom,
+	"srnd":            CommandTypeSeedRandom,
+	"visit":           CommandTypeVisitIndex,
+	"seq":             CommandTypeSequenceShuffleIndex,
+	"thread":          CommandTypeStartThread,
+	"done":            CommandTypeDone,
+	"end":             CommandTypeEnd,
+	"listInt":         CommandTypeListFromInt,
+	"range":           CommandTypeListRange,
+	"lrnd":            CommandTypeListRandom,
+	"#":               CommandTypeBeginTag,
+	"/#":              CommandTypeEndTag,
 }
 
 func parseContainerMetadata(container *Container, md map[string]any) error {
@@ -226,68 +252,95 @@ func parseContainerMetadata(container *Container, md map[string]any) error {
 }
 
 func parseVariableOperation(jMap map[string]any) (RuntimeObject, bool) {
-	if v, ok := jMap["VAR?"]; ok {
-		return NewVariableReference(v.(string)), true
+	if v, ok := jMap["VAR?"].(string); ok {
+		return NewVariableReference(v), true
 	}
-	if v, ok := jMap["VAR="]; ok {
-		varName := v.(string)
-		isNewDecl := true
-		if _, ok := jMap["re"]; ok {
-			isNewDecl = false
+	if v, ok := jMap["CNT?"].(string); ok {
+		// A read count: a reference to how often a container has been visited
+		readCount := NewVariableReference("")
+		readCount.PathForCount = NewPathFromString(v)
+		return readCount, true
+	}
+	if v, ok := jMap["^var"].(string); ok {
+		// A variable pointer, as passed to a "ref" parameter
+		contextIndex := -1
+		if ci, ok := jsonInt(jMap["ci"]); ok {
+			contextIndex = ci
 		}
-		va := NewVariableAssignment(varName, isNewDecl)
-		va.isGlobal = true // Usually VAR= is global
+		return NewVariablePointerValue(v, contextIndex), true
+	}
+	if v, ok := jMap["#"].(string); ok {
+		// Legacy tag, from stories compiled before tags could be dynamic
+		return NewTag(v), true
+	}
+
+	_, isReassignment := jMap["re"]
+	if v, ok := jMap["VAR="].(string); ok {
+		va := NewVariableAssignment(v, !isReassignment)
+		va.isGlobal = true
 		return va, true
 	}
-	if v, ok := jMap["temp="]; ok {
-		varName := v.(string)
-		isNewDecl := true
-		if _, ok := jMap["re"]; ok {
-			isNewDecl = false
-		}
-		va := NewVariableAssignment(varName, isNewDecl)
+	if v, ok := jMap["temp="].(string); ok {
+		va := NewVariableAssignment(v, !isReassignment)
 		va.isGlobal = false
 		return va, true
 	}
 	return nil, false
 }
 
+// jsonInt reads an integer from a decoded JSON number.
+func jsonInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return int(i), true
+		}
+		if f, err := n.Float64(); err == nil {
+			return int(f), true
+		}
+	case float64:
+		return int(n), true
+	case int:
+		return n, true
+	}
+	return 0, false
+}
+
 func parseDivert(jMap map[string]any) (RuntimeObject, bool) {
+	var div *Divert
+	var target any
 	if v, ok := jMap["->"]; ok {
-		div := NewDivert()
-		div.TargetPath = NewPathFromString(v.(string))
-		if _, ok := jMap["c"]; ok {
-			div.IsConditional = true
-		}
-		if _, ok := jMap["var"]; ok {
-			div.VariableDivertName = v.(string)
-			div.TargetPath = nil
-		}
-		return div, true
-	}
-	if v, ok := jMap["->t->"]; ok {
-		div := NewDivertWithPushType(PushPopTypeTunnel)
-		div.TargetPath = NewPathFromString(v.(string))
-		if _, ok := jMap["c"]; ok {
-			div.IsConditional = true
-		}
-		return div, true
-	}
-	if v, ok := jMap["f()"]; ok {
-		div := NewDivertWithPushType(PushPopTypeFunction)
-		div.TargetPath = NewPathFromString(v.(string))
-		return div, true
-	}
-	if v, ok := jMap["x()"]; ok {
-		div := NewDivert()
+		div, target = NewDivert(), v
+	} else if v, ok := jMap["f()"]; ok {
+		div, target = NewDivertWithPushType(PushPopTypeFunction), v
+	} else if v, ok := jMap["->t->"]; ok {
+		div, target = NewDivertWithPushType(PushPopTypeTunnel), v
+	} else if v, ok := jMap["x()"]; ok {
+		div, target = NewDivert(), v
 		div.IsExternal = true
-		div.TargetPath = NewPathFromString(v.(string))
-		if args, ok := jMap["exArgs"]; ok {
-			div.ExternalArgs = int(args.(float64))
-		}
-		return div, true
+	} else {
+		return nil, false
 	}
-	return nil, false
+
+	targetStr, ok := target.(string)
+	if !ok {
+		return nil, false
+	}
+
+	if _, isVariable := jMap["var"]; isVariable {
+		div.VariableDivertName = targetStr
+	} else {
+		div.TargetPath = NewPathFromString(targetStr)
+	}
+
+	_, div.IsConditional = jMap["c"]
+
+	if div.IsExternal {
+		if args, ok := jsonInt(jMap["exArgs"]); ok {
+			div.ExternalArgs = args
+		}
+	}
+	return div, true
 }
 
 func parseList(jMap map[string]any) (RuntimeObject, bool) {
@@ -305,9 +358,7 @@ func parseList(jMap map[string]any) (RuntimeObject, bool) {
 					itemName = rawName
 				}
 				var itemVal int
-				if f, ok := val.(float64); ok {
-					itemVal = int(f)
-				} else if i, ok := val.(int); ok {
+				if i, ok := jsonInt(val); ok {
 					itemVal = i
 				} else if s, ok := val.(string); ok {
 					originName = rawName
@@ -327,8 +378,8 @@ func parseChoicePoint(jMap map[string]any) (RuntimeObject, bool) {
 		pathString := v.(string)
 		cp := NewChoicePoint(false, false, false, false, false)
 		cp.SetPathStringOnChoice(pathString)
-		if flg, ok := jMap["flg"]; ok {
-			cp.SetFlags(int(flg.(float64)))
+		if flg, ok := jsonInt(jMap["flg"]); ok {
+			cp.SetFlags(flg)
 		}
 		return cp, true
 	}
@@ -336,8 +387,8 @@ func parseChoicePoint(jMap map[string]any) (RuntimeObject, bool) {
 		pathString := v.(string)
 		cp := NewChoicePoint(false, false, false, false, false)
 		cp.SetPathStringOnChoice(pathString)
-		if flg, ok := jMap["flg"]; ok {
-			cp.SetFlags(int(flg.(float64)))
+		if flg, ok := jsonInt(jMap["flg"]); ok {
+			cp.SetFlags(flg)
 		}
 		return cp, true
 	}
@@ -354,8 +405,7 @@ func parseDivertTargetValue(jMap map[string]any) (RuntimeObject, bool) {
 }
 
 func parseContainerFlags(container *Container, v any) {
-	if flags, ok := v.(float64); ok {
-		f := int(flags)
+	if f, ok := jsonInt(v); ok {
 		if (f & 1) > 0 {
 			container.VisitsShouldBeCounted = true
 		}

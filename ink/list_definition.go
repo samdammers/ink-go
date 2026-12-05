@@ -25,3 +25,14 @@ func (ld *ListDefinition) ContainsItem(itemName string) bool {
 	_, ok := ld.Items[itemName]
 	return ok
 }
+
+// ItemWithValue returns the item of this definition that has the given
+// value, if there is one.
+func (ld *ListDefinition) ItemWithValue(value int) (ListItem, bool) {
+	for name, itemValue := range ld.Items {
+		if itemValue == value {
+			return NewListItem(ld.Name, name), true
+		}
+	}
+	return ListItem{}, false
+}

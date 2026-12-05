@@ -291,3 +291,26 @@ func (ss *StoryState) IncrementVisitCountForContainer(container *Container) {
 func (ss *StoryState) RecordTurnIndexVisitToContainer(container *Container) {
 	ss.TurnIndices[container] = ss.CurrentTurnIndex
 }
+
+// ForceEnd ends the story immediately, e.g. after an error in its content.
+func (ss *StoryState) ForceEnd() {
+	ss.GetCallStack().Reset()
+	ss.CurrentChoices = make([]*Choice, 0)
+	ss.GeneratedChoices = make([]*Choice, 0)
+	ss.CurrentFlow.CurrentChoices = make([]*Choice, 0)
+	ss.SetCurrentPointer(NullPointer)
+	ss.SetPreviousPointer(NullPointer)
+	ss.DidSafeExit = true
+}
+
+// ToJSON saves the state of the story as JSON. It is the same as
+// Story.ToJSON.
+func (ss *StoryState) ToJSON() (string, error) {
+	return ss.Story.ToJSON()
+}
+
+// LoadJSON restores a state that was saved with ToJSON. It is the same as
+// Story.LoadState.
+func (ss *StoryState) LoadJSON(jsonStr string) error {
+	return ss.Story.LoadState(jsonStr)
+}

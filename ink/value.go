@@ -2,30 +2,46 @@ package ink
 
 import (
 	"fmt"
+	"math"
 	"strconv"
+	"strings"
 )
 
 // ValueType identifies the type of a Value object.
+//
+// The order is significant and matches the reference runtimes: when an
+// operation is given parameters of different types, they are all coerced to
+// the type that comes last in this list.
 type ValueType int
 
 const (
-	// ValueTypeNoType is the default type for a value.
-	ValueTypeNoType ValueType = iota
-	// ValueTypeInt is the type for integer values.
-	ValueTypeInt
+	// ValueTypeNoType is the type of something that isn't a value.
+	ValueTypeNoType ValueType = iota - 1
 	// ValueTypeBool is the type for boolean values.
 	ValueTypeBool
+	// ValueTypeInt is the type for integer values.
+	ValueTypeInt
 	// ValueTypeFloat is the type for float values.
 	ValueTypeFloat
-	// ValueTypeString is the type for string values.
-	ValueTypeString
-	// ValueTypeVariablePointer is the type for variable pointer values.
-	ValueTypeVariablePointer
-	// ValueTypeDivertTarget is the type for divert target values.
-	ValueTypeDivertTarget
 	// ValueTypeList is the type for list values.
 	ValueTypeList
+	// ValueTypeString is the type for string values.
+	ValueTypeString
+	// ValueTypeDivertTarget is the type for divert target values.
+	ValueTypeDivertTarget
+	// ValueTypeVariablePointer is the type for variable pointer values.
+	ValueTypeVariablePointer
 )
+
+var valueTypeNames = [...]string{"Bool", "Int", "Float", "List", "String", "DivertTarget", "VariablePointer"}
+
+// String returns the name of the value type, as used in error messages.
+func (t ValueType) String() string {
+	if t >= 0 && int(t) < len(valueTypeNames) {
+		return valueTypeNames[t]
+	}
+	return "NoType"
+}
 
 // Value is the interface for all value types.
 type Value interface {
@@ -48,6 +64,80 @@ func (v *value[T]) GetValueObject() any {
 	return v.Value
 }
 
+// badCast is the error for a cast between types that can't be converted.
+func badCast(v Value, targetType ValueType) error {
+	return fmt.Errorf("can't cast %v from %v to %v", v.GetValueObject(), v.GetValueType(), targetType)
+}
+
+// wrapInt32 wraps an integer to the 32 bit range that ink integers have in
+// the reference runtimes.
+func wrapInt32(v int) int {
+	return int(int32(v)) //nolint:gosec // deliberate 32 bit wrap-around
+}
+
+// floatToInt truncates towards zero and saturates at the 32 bit limits.
+func floatToInt(f float64) int {
+	switch {
+	case math.IsNaN(f):
+		return 0
+	case f >= math.MaxInt32:
+		return math.MaxInt32
+	case f <= math.MinInt32:
+		return math.MinInt32
+	}
+	return int(f)
+}
+
+// widenFloat32 converts the result of 32 bit arithmetic to a float64 that has
+// the same shortest decimal form, e.g. float32(4.4) becomes 4.4 rather than
+// 4.400000095367432.
+func widenFloat32(f float32) float64 {
+	f64 := float64(f)
+	if math.IsNaN(f64) || math.IsInf(f64, 0) {
+		return f64
+	}
+	widened, err := strconv.ParseFloat(strconv.FormatFloat(f64, 'g', -1, 32), 64)
+	if err != nil {
+		return f64
+	}
+	return widened
+}
+
+// formatFloat prints a float the way the reference Java runtime does: as a
+// 32 bit value in its shortest decimal form, always with a decimal point
+// ("7.0"), switching to scientific notation outside of [1e-3, 1e7).
+func formatFloat(f float64) string {
+	f32 := float64(float32(f))
+	switch {
+	case math.IsNaN(f32):
+		return "NaN"
+	case math.IsInf(f32, 1):
+		return "Infinity"
+	case math.IsInf(f32, -1):
+		return "-Infinity"
+	case f32 == 0:
+		if math.Signbit(f32) {
+			return "-0.0"
+		}
+		return "0.0"
+	}
+
+	if abs := math.Abs(f32); abs >= 1e-3 && abs < 1e7 {
+		s := strconv.FormatFloat(f32, 'f', -1, 32)
+		if !strings.Contains(s, ".") {
+			s += ".0"
+		}
+		return s
+	}
+
+	mantissa, exponent, _ := strings.Cut(strconv.FormatFloat(f32, 'e', -1, 32), "e")
+	if !strings.Contains(mantissa, ".") {
+		mantissa += ".0"
+	}
+	exp, _ := strconv.Atoi(exponent)
+	return mantissa + "E" + strconv.Itoa(exp)
+}
+
 // --- StringValue ---
 
 // StringValue is a value that holds a string.
@@ -62,13 +152,7 @@ func NewStringValue(val string) *StringValue {
 	sv := &StringValue{}
 	sv.Value = val
 	sv.isNewline = (sv.Value == "\n")
-	sv.isInlineWhitespace = true
-	for _, r := range sv.Value {
-		if r != ' ' && r != '\t' {
-			sv.isInlineWhitespace = false
-			break
-		}
-	}
+	sv.isInlineWhitespace = strings.Trim(val, " \t") == ""
 	return sv
 }
 
@@ -79,34 +163,37 @@ func (sv *StringValue) GetValueType() ValueType {
 
 // IsTruthy returns true if the string is not empty.
 func (sv *StringValue) IsTruthy() bool {
-	return len(sv.Value) > 0
+	return sv.Value != ""
 }
 
-// GetIsNewline returns true if the string is exactly a newline.
+// GetIsNewline returns true if the string is a newline.
 func (sv *StringValue) GetIsNewline() bool {
 	return sv.isNewline
 }
 
-// Cast converts the string to a new type.
+// String returns the string itself.
+func (sv *StringValue) String() string {
+	return sv.Value
+}
+
+// Cast converts the value to a new type. A string that can't be parsed as
+// the requested number type casts to a nil Value with no error.
 func (sv *StringValue) Cast(newType ValueType) (Value, error) {
-	if newType == sv.GetValueType() {
-		return sv, nil
-	}
-
 	switch newType {
+	case ValueTypeString:
+		return sv, nil
 	case ValueTypeInt:
-		if i, err := strconv.Atoi(sv.Value); err == nil {
-			return NewIntValue(i), nil
+		if i, err := strconv.ParseInt(sv.Value, 10, 32); err == nil {
+			return NewIntValue(int(i)), nil
 		}
-		return nil, nil // Java returns null on failed cast
+		return nil, nil //nolint:nilnil // an unparseable number is "no value", as in the reference runtimes
 	case ValueTypeFloat:
-		if f, err := strconv.ParseFloat(sv.Value, 64); err == nil {
-			return NewFloatValue(f), nil
+		if f, err := strconv.ParseFloat(strings.TrimSpace(sv.Value), 32); err == nil {
+			return NewFloatValue(widenFloat32(float32(f))), nil
 		}
-		return nil, nil // Java returns null on failed cast
+		return nil, nil //nolint:nilnil // an unparseable number is "no value", as in the reference runtimes
 	}
-
-	return nil, fmt.Errorf("cannot cast StringValue to %v", newType)
+	return nil, badCast(sv, newType)
 }
 
 // --- IntValue ---
@@ -133,25 +220,33 @@ func (iv *IntValue) IsTruthy() bool {
 	return iv.Value != 0
 }
 
-// Cast converts the integer to a new type.
-func (iv *IntValue) Cast(newType ValueType) (Value, error) {
-	if newType == iv.GetValueType() {
-		return iv, nil
-	}
+// String returns the decimal form of the integer.
+func (iv *IntValue) String() string {
+	return strconv.Itoa(iv.Value)
+}
 
+// Cast converts the value to a new type.
+func (iv *IntValue) Cast(newType ValueType) (Value, error) {
 	switch newType {
+	case ValueTypeInt:
+		return iv, nil
+	case ValueTypeBool:
+		return NewBoolValue(iv.Value != 0), nil
 	case ValueTypeFloat:
 		return NewFloatValue(float64(iv.Value)), nil
 	case ValueTypeString:
-		return NewStringValue(strconv.Itoa(iv.Value)), nil
+		return NewStringValue(iv.String()), nil
 	}
-
-	return nil, fmt.Errorf("cannot cast IntValue to %v", newType)
+	return nil, badCast(iv, newType)
 }
 
 // --- FloatValue ---
 
 // FloatValue is a value that holds a float.
+//
+// The value is stored as a float64, but ink floats are 32 bit: arithmetic and
+// printing are done at 32 bit precision so that output matches the reference
+// runtimes. See docs/decisions/0001-number-type-fidelity.md.
 type FloatValue struct {
 	value[float64]
 }
@@ -173,27 +268,33 @@ func (fv *FloatValue) IsTruthy() bool {
 	return fv.Value != 0.0
 }
 
-// Cast converts the float to a new type.
-func (fv *FloatValue) Cast(newType ValueType) (Value, error) {
-	if newType == fv.GetValueType() {
-		return fv, nil
-	}
-
-	switch newType {
-	case ValueTypeInt:
-		return NewIntValue(int(fv.Value)), nil
-	case ValueTypeString:
-		return NewStringValue(strconv.FormatFloat(fv.Value, 'f', -1, 64)), nil
-	}
-
-	return nil, fmt.Errorf("cannot cast FloatValue to %v", newType)
+// String returns the float as the story prints it. A float always prints
+// with a decimal point, e.g. "7.0".
+func (fv *FloatValue) String() string {
+	return formatFloat(fv.Value)
 }
 
-// --- CreateValue ---
+// Cast converts the value to a new type.
+func (fv *FloatValue) Cast(newType ValueType) (Value, error) {
+	switch newType {
+	case ValueTypeFloat:
+		return fv, nil
+	case ValueTypeBool:
+		return NewBoolValue(fv.Value != 0), nil
+	case ValueTypeInt:
+		return NewIntValue(floatToInt(fv.Value)), nil
+	case ValueTypeString:
+		return NewStringValue(fv.String()), nil
+	}
+	return nil, badCast(fv, newType)
+}
 
-// CreateValue is a factory function that creates a Value object from a native Go type.
+// CreateValue creates a new Value from a Go value. It returns nil for nil
+// and for types that ink can't represent.
 func CreateValue(val any) Value {
 	switch v := val.(type) {
+	case bool:
+		return NewBoolValue(v)
 	case int:
 		return NewIntValue(v)
 	case int32:
@@ -201,21 +302,15 @@ func CreateValue(val any) Value {
 	case int64:
 		return NewIntValue(int(v))
 	case float32:
-		return NewFloatValue(float64(v))
+		return NewFloatValue(widenFloat32(v))
 	case float64:
 		return NewFloatValue(v)
 	case string:
 		return NewStringValue(v)
-	case bool:
-		if v {
-			return NewIntValue(1)
-		}
-		return NewIntValue(0)
-	case nil:
-		return nil
-	// TODO: Add other types: *Path, List
-	default:
-		// Fallback for unknown types to avoid panic
-		return NewStringValue(fmt.Sprintf("%v", v))
+	case *Path:
+		return NewDivertTargetValue(v)
+	case *List:
+		return NewListValue(v)
 	}
+	return nil
 }
