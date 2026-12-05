@@ -333,3 +333,12 @@ func assertArrayEquals(t *testing.T, expected, actual []string) {
 		}
 	}
 }
+
+// switchFlow is Java's story.switchFlow(name).
+func switchFlow(t *testing.T, story *ink.Story, name string) {
+	t.Helper()
+
+	if err := story.SwitchFlow(name); err != nil {
+		t.Fatalf("SwitchFlow(%q): %v", name, err)
+	}
+}
