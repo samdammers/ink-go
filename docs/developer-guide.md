@@ -45,7 +45,7 @@ This is the most critical suite. It is a translation of the conformance tests of
 
 **Known gaps.** A spec that the runtime does not pass is listed, with the reason, in `knownGaps` in `test/conformance_gaps_test.go`, and is skipped so that the build stays green while the gap stays visible. The list is empty at present: every spec in the suite passes.
 
-The suite does not yet hold the upstream specs for parts of the API that games call (evaluating an ink function, observing variables, fallbacks for external functions), because the runtime does not have those features yet. They are added along with the features.
+The suite holds every test of the upstream conformance suite. A handful are skipped, each with its reason: those whose compiled fixture is missing from `test/testdata`, and the profiler test, because the profiler is not ported.
 
 ```bash
 # What passes and what is skipped, with reasons

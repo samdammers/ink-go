@@ -15,10 +15,22 @@ type Story struct {
 	// continueSingleStep.
 	stateSnapshotAtLastNewline *StoryState
 
-	MainContent       *Container
-	state             *StoryState
-	ListDefinitions   *ListDefinitionsOrigin
-	externalFunctions map[string]ExternalFunction
+	// sawLookaheadUnsafeFunctionAfterNewline is set when the story, looking
+	// ahead, reaches an external function that must not be called early.
+	sawLookaheadUnsafeFunctionAfterNewline bool
+
+	// recursiveContinueCount counts the calls to Continue that are running.
+	// There is more than one when game code that the story called runs the
+	// story again, e.g. with EvaluateFunction.
+	recursiveContinueCount int
+
+	MainContent     *Container
+	state           *StoryState
+	ListDefinitions *ListDefinitionsOrigin
+
+	externalFunctions              map[string]externalFunctionDef
+	allowExternalFunctionFallbacks bool
+	variableObservers              map[string][]VariableObserver
 }
 
 // ExternalFunction represents a bound external function.
@@ -70,7 +82,7 @@ func NewStory(jsonString string) (*Story, error) {
 	story := &Story{
 		MainContent:       rootContainer,
 		ListDefinitions:   listDefsOrigin,
-		externalFunctions: make(map[string]ExternalFunction),
+		externalFunctions: make(map[string]externalFunctionDef),
 	}
 
 	story.state = NewStoryState(story)
@@ -348,9 +360,24 @@ func (s *Story) continueInternal(millisecsLimitAsync float64) error {
 	// Ensure root has path? GetPath initializes it if nil.
 	s.MainContent.GetPath()
 
+	s.recursiveContinueCount++
+	defer func() { s.recursiveContinueCount-- }()
+
 	s.state.DidSafeExit = false
 	s.state.ResetOutput()
+
+	// A Continue that runs inside another one, because the story called game
+	// code that runs the story, has a line of its own to look ahead on.
+	outerSnapshot := s.stateSnapshotAtLastNewline
 	s.stateSnapshotAtLastNewline = nil
+	defer func() { s.stateSnapshotAtLastNewline = outerSnapshot }()
+
+	// It's possible for ink to call game to call ink to call game etc. In
+	// this case, we only want to batch observe variable changes for the
+	// outermost call.
+	if s.recursiveContinueCount == 1 {
+		s.state.GetVariablesState().SetBatchObservingVariableChanges(true)
+	}
 
 	for s.state.CanContinue() {
 		outputStreamEndsInNewline, err := s.continueSingleStep()
@@ -373,6 +400,12 @@ func (s *Story) continueInternal(millisecsLimitAsync float64) error {
 		s.checkEndOfContent()
 	}
 	s.state.DidSafeExit = false
+	s.sawLookaheadUnsafeFunctionAfterNewline = false
+
+	// Tell the observers about the variables that changed, all in one go
+	if s.recursiveContinueCount == 1 {
+		s.state.GetVariablesState().SetBatchObservingVariableChanges(false)
+	}
 
 	return nil
 }
@@ -436,18 +469,17 @@ func (s *Story) continueSingleStep() (bool, error) {
 			s.stateSnapshotAtLastNewline.CurrentText(), s.state.CurrentText(),
 			len(s.stateSnapshotAtLastNewline.GetCurrentTags()), len(s.state.GetCurrentTags()))
 
-		switch change {
-		case outputExtendedBeyondNewline:
+		switch {
+		case change == outputExtendedBeyondNewline || s.sawLookaheadUnsafeFunctionAfterNewline:
 			// The last time we saw a newline, it was definitely the end of
 			// the line, so we want to rewind to that point.
 			s.state = s.stateSnapshotAtLastNewline
 			s.stateSnapshotAtLastNewline = nil
 			return true, nil
-		case outputNewlineRemoved:
+		case change == outputNewlineRemoved:
 			// Newline that previously existed is no longer valid - e.g.
 			// glue was encountered that caused it to be removed.
 			s.stateSnapshotAtLastNewline = nil
-		case outputNoChange:
 		}
 	}
 

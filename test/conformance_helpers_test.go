@@ -1,6 +1,8 @@
 package test
 
 import (
+	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"strings"
@@ -341,4 +343,122 @@ func switchFlow(t *testing.T, story *ink.Story, name string) {
 	if err := story.SwitchFlow(name); err != nil {
 		t.Fatalf("SwitchFlow(%q): %v", name, err)
 	}
+}
+
+// visitCountAtPathString is Java's story.getState().visitCountAtPathString(path).
+func visitCountAtPathString(t *testing.T, story *ink.Story, path string) int {
+	t.Helper()
+
+	count, err := story.State().VisitCountAtPathString(path)
+	if err != nil {
+		t.Fatalf("State().VisitCountAtPathString(%q): %v", path, err)
+	}
+
+	return count
+}
+
+// intValue is Java's `(int) value` cast on a value read through the API, as
+// in `(int) story.getVariablesState().get("x")`. A value that is not an int (a
+// ClassCastException or NullPointerException in Java) aborts the test.
+func intValue(t *testing.T, value any) int {
+	t.Helper()
+
+	v, ok := value.(int)
+	if !ok {
+		t.Fatalf("expected an int, got %T %#v", value, value)
+	}
+
+	return v
+}
+
+// tryCoerce ports Java's story.tryCoerce(value, type), which has no Go
+// equivalent on the story. It performs the same conversions:
+//
+//	to int:     int as is, float rounded like Math.round, bool as 1 or 0
+//	to float64: float as is, int widened
+//	to bool:    bool as is, int compared with 0
+//
+// Anything else is an error ("Failed to cast ..." in Java). Java returns null
+// for a null value; here a nil value is an error because the Java callers
+// unbox the result straight away.
+func tryCoerce[T int | float64 | bool](value any) (T, error) {
+	var zero T
+	var coerced any
+
+	switch any(zero).(type) {
+	case int:
+		switch v := value.(type) {
+		case int:
+			coerced = v
+		case float32:
+			coerced = int(math.Floor(float64(v) + 0.5))
+		case float64:
+			coerced = int(math.Floor(v + 0.5))
+		case bool:
+			if v {
+				coerced = 1
+			} else {
+				coerced = 0
+			}
+		}
+	case float64:
+		switch v := value.(type) {
+		case float64:
+			coerced = v
+		case float32:
+			coerced = float64(v)
+		case int:
+			coerced = float64(v)
+		}
+	case bool:
+		switch v := value.(type) {
+		case bool:
+			coerced = v
+		case int:
+			coerced = v != 0
+		}
+	}
+
+	result, ok := coerced.(T)
+	if !ok {
+		return zero, fmt.Errorf("failed to cast %T to %T", value, zero)
+	}
+
+	return result, nil
+}
+
+// castInt is the unchecked `(Integer) arg` cast that Java's ExternalFunctionN
+// base classes apply when coerceArg is not overridden: no conversion, and a
+// value of another type is an error (a ClassCastException in Java).
+func castInt(arg any) (int, error) {
+	v, ok := arg.(int)
+	if !ok {
+		return 0, fmt.Errorf("cannot cast %T to int", arg)
+	}
+
+	return v, nil
+}
+
+// castFloat is the unchecked `(Float) arg` cast of Java's ExternalFunctionN
+// base classes. Ink floats may cross the Go API as float32 or float64, so both
+// are accepted; anything else is an error.
+func castFloat(arg any) (float64, error) {
+	switch v := arg.(type) {
+	case float32:
+		return float64(v), nil
+	case float64:
+		return v, nil
+	}
+
+	return 0, fmt.Errorf("cannot cast %T to float", arg)
+}
+
+// expectArgs is the arity check of Java's ExternalFunction0..3 base classes
+// (IllegalArgumentException "Expecting N arguments.").
+func expectArgs(args []any, count int) error {
+	if len(args) != count {
+		return fmt.Errorf("expecting %d arguments, got %d", count, len(args))
+	}
+
+	return nil
 }
