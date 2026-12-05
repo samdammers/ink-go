@@ -99,6 +99,48 @@ func (s *Story) ResetGlobals() error {
 	return nil
 }
 
+// ResetState starts the story again from the beginning, with every variable
+// back at its initial value and no flows other than the default one.
+func (s *Story) ResetState() error {
+	s.stateSnapshotAtLastNewline = nil
+	s.state = NewStoryState(s)
+	return s.ResetGlobals()
+}
+
+// SwitchFlow makes the flow with the given name the current one, creating it
+// if it doesn't exist yet.
+//
+// A flow is a separate thread of the story with its own position, output and
+// choices, so that several parts of one story can be played side by side, e.g.
+// conversations with different characters. Variables and visit counts are
+// shared between flows. A new flow starts at the top of the story; use
+// ChoosePathString to send it somewhere.
+func (s *Story) SwitchFlow(flowName string) error {
+	return s.state.SwitchFlow(flowName)
+}
+
+// RemoveFlow discards a flow that was created with SwitchFlow. If it is the
+// current flow, the story returns to the default flow.
+func (s *Story) RemoveFlow(flowName string) error {
+	return s.state.RemoveFlow(flowName)
+}
+
+// SwitchToDefaultFlow returns to the flow that the story started in.
+func (s *Story) SwitchToDefaultFlow() {
+	s.state.SwitchToDefaultFlow()
+}
+
+// CurrentFlowName returns the name of the flow that the story is running in.
+func (s *Story) CurrentFlowName() string {
+	return s.state.CurrentFlowName()
+}
+
+// AliveFlowNames returns the names of the flows that have been created with
+// SwitchFlow and not removed. The default flow is not included.
+func (s *Story) AliveFlowNames() []string {
+	return s.state.AliveFlowNames()
+}
+
 // State returns the current StoryState.
 func (s *Story) State() *StoryState {
 	return s.state

@@ -95,7 +95,7 @@ func (s *Story) restoreStoryState(dto *StoryStateDto) error {
 
 	// Set Current Flow
 	if currFlow, ok := s.state.NamedFlows[dto.CurrentFlowName]; ok {
-		s.state.CurrentFlow = currFlow
+		s.state.setCurrentFlow(currFlow)
 	} else {
 		// Default fallback if not found? Should generally exist.
 		// If explicit "DEFAULT_FLOW" is missing, we might need to create it?
@@ -222,24 +222,16 @@ func (s *Story) restoreThread(dto *CallStackThreadDto) (*CallStackThread, error)
 }
 
 func (s *Story) restoreElement(dto *CallStackElementDto) (*CallStackElement, error) {
-	// Reconstruct pointer
-	var p Pointer
-	if dto.CPath != "" {
-		path := NewPathFromString(dto.CPath)
-		p = s.PointerAtPath(path)
-		p.Index = dto.Idx
-
-		if p.IsNull() {
-			// This might happen if CPath is empty string (root?) handled above.
-			// Or if pointer resolution failed.
-			// "root" path is empty components.
-			if dto.CPath == "" && dto.Idx == 0 {
-				p.Container = s.MainContent
-				p.Index = 0
-			}
+	// Reconstruct pointer. An element without a path has no position, e.g.
+	// when the story has stopped at a choice.
+	p := NullPointer
+	if dto.CPath != nil {
+		container := s.containerAtPath(NewPathFromString(*dto.CPath))
+		if container == nil {
+			return nil, fmt.Errorf("when loading state, internal story location couldn't be found: %s. "+
+				"Has the story changed since this save data was created?", *dto.CPath)
 		}
-	} else {
-		p = NullPointer
+		p = NewPointer(container, dto.Idx)
 	}
 
 	el := NewCallStackElement(PushPopType(dto.Type), p, dto.Exp)

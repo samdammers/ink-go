@@ -50,7 +50,10 @@ type CallStackThreadDto struct {
 
 // CallStackElementDto represents a saved element on the call stack.
 type CallStackElementDto struct {
-	CPath              string                 `json:"cPath,omitempty"`
+	// CPath is the path of the container that the element points into. It is
+	// a pointer because the path of the root container is the empty string,
+	// which has to be told apart from "no position".
+	CPath              *string                `json:"cPath,omitempty"`
 	Idx                int                    `json:"idx"`
 	Exp                bool                   `json:"exp"`
 	Type               int                    `json:"type"`

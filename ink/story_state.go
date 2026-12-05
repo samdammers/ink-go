@@ -1,7 +1,9 @@
 package ink
 
 import (
+	"errors"
 	"math/rand"
+	"sort"
 	"strings"
 )
 
@@ -24,9 +26,8 @@ type StoryState struct {
 
 	Story *Story
 
-	CurrentFlow    *Flow
-	NamedFlows     map[string]*Flow
-	AliveFlowNames []string
+	CurrentFlow *Flow
+	NamedFlows  map[string]*Flow
 
 	OutputStreamDirty     bool
 	OutputStreamTagsDirty bool
@@ -43,7 +44,6 @@ func NewStoryState(story *Story) *StoryState {
 		CurrentTurnIndex: -1,
 		EvaluationStack:  make([]RuntimeObject, 0),
 		NamedFlows:       make(map[string]*Flow),
-		AliveFlowNames:   []string{}, // Will be populated
 	}
 
 	// Seed random
@@ -54,31 +54,101 @@ func NewStoryState(story *Story) *StoryState {
 	return ss
 }
 
+// defaultFlowName is the name of the flow that a story starts in.
+const defaultFlowName = "DEFAULT_FLOW"
+
 // GoToStart resets the story state to the start.
 func (ss *StoryState) GoToStart() {
-	ss.CallStack = NewCallStack(ss.Story.MainContent)
-	// Provide method to access ListDefs in Story
+	// Start again in the default flow, with no others
+	flow := NewFlow(defaultFlowName, ss.Story)
+	ss.NamedFlows = map[string]*Flow{defaultFlowName: flow}
+
 	if ss.VariablesState == nil {
-		ss.VariablesState = NewVariablesState(ss.CallStack, ss.Story.GetListDefinitions())
-	} else {
-		ss.VariablesState.CallStack = ss.CallStack
+		ss.VariablesState = NewVariablesState(flow.CallStack, ss.Story.GetListDefinitions())
 	}
-
-	// Initial Flow
-	ss.CurrentFlow = NewFlow("DEFAULT_FLOW", ss.Story)
-	ss.NamedFlows["DEFAULT_FLOW"] = ss.CurrentFlow
-
-	ss.OutputStreamDirty = true
-	ss.AliveFlowNames = []string{"DEFAULT_FLOW"}
+	ss.setCurrentFlow(flow)
 
 	ss.VisitCounts = make(map[*Container]int)
 	ss.TurnIndices = make(map[*Container]int)
 	ss.CurrentTurnIndex = -1
+}
 
-	// Start
-	ss.CallStack.Reset()
-	ss.CurrentFlow.CallStack = ss.CallStack
+// setCurrentFlow makes a flow the one that the story runs in. The call stack
+// belongs to the flow, so everything that holds on to it has to follow.
+func (ss *StoryState) setCurrentFlow(flow *Flow) {
+	ss.CurrentFlow = flow
+	ss.CallStack = flow.CallStack
+	ss.VariablesState.CallStack = flow.CallStack
+
+	// Cause text to be regenerated from output stream if necessary
 	ss.OutputStreamDirty = true
+}
+
+// CurrentFlowName returns the name of the flow that the story is running in.
+func (ss *StoryState) CurrentFlowName() string {
+	return ss.CurrentFlow.Name
+}
+
+// CurrentFlowIsDefaultFlow reports whether the story is running in the flow
+// that it started in.
+func (ss *StoryState) CurrentFlowIsDefaultFlow() bool {
+	return ss.CurrentFlow.Name == defaultFlowName
+}
+
+// AliveFlowNames returns the names of the flows that have been created with
+// SwitchFlow and not removed, in alphabetical order. The default flow is not
+// included.
+func (ss *StoryState) AliveFlowNames() []string {
+	names := make([]string, 0, len(ss.NamedFlows))
+	for name := range ss.NamedFlows {
+		if name != defaultFlowName {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// SwitchFlow makes the flow with the given name the current one, creating it
+// if it doesn't exist yet. A new flow starts at the top of the story.
+func (ss *StoryState) SwitchFlow(flowName string) error {
+	if flowName == "" {
+		return errors.New("must pass a non-empty string to SwitchFlow")
+	}
+	if flowName == ss.CurrentFlow.Name {
+		return nil
+	}
+
+	flow, exists := ss.NamedFlows[flowName]
+	if !exists {
+		flow = NewFlow(flowName, ss.Story)
+		ss.NamedFlows[flowName] = flow
+	}
+	ss.setCurrentFlow(flow)
+	return nil
+}
+
+// SwitchToDefaultFlow returns to the flow that the story started in.
+func (ss *StoryState) SwitchToDefaultFlow() {
+	_ = ss.SwitchFlow(defaultFlowName)
+}
+
+// RemoveFlow discards a flow. If it is the current flow, the story returns
+// to the default flow, which can't be removed.
+func (ss *StoryState) RemoveFlow(flowName string) error {
+	if flowName == "" {
+		return errors.New("must pass a non-empty string to RemoveFlow")
+	}
+	if flowName == defaultFlowName {
+		return errors.New("cannot destroy default flow")
+	}
+
+	// If we're currently in the flow that's being removed, switch back to default
+	if ss.CurrentFlow.Name == flowName {
+		ss.SwitchToDefaultFlow()
+	}
+	delete(ss.NamedFlows, flowName)
+	return nil
 }
 
 // GetCallStack returns the current call stack.
@@ -680,7 +750,6 @@ func (ss *StoryState) Copy() *StoryState {
 		}
 		cp.NamedFlows[name] = flow
 	}
-	cp.AliveFlowNames = append([]string(nil), ss.AliveFlowNames...)
 
 	cp.VariablesState = ss.VariablesState.Copy(cp.CallStack)
 
