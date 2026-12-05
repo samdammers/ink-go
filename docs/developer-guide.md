@@ -1,10 +1,10 @@
 # Developer Guide: Workflow & Testing
 
-This guide is for developers contributing to `go-ink`. It covers how to build, test, and debug the engine.
+This guide is for developers contributing to `ink-go`. It covers how to build, test, and debug the engine.
 
 ## Prerequisites
 
-- **Go 1.18+**: Required for Generics support.
+- **Go 1.27+**: The version declared in `go.mod`.
 - **Git**: For version control.
 
 ## Building

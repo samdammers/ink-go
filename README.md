@@ -21,13 +21,13 @@
 
 A native Go runtime for the **Ink** narrative scripting language.
 
-`go-ink` allows you to load and play stories written in [Inkle's Ink language](https://github.com/inkle/ink) directly within your Go applications. It is designed to be idiomatic, fast, and fully compatible with the standard Ink JSON format.
+`ink-go` allows you to load and play stories written in [Inkle's Ink language](https://github.com/inkle/ink) directly within your Go applications. It is designed to be idiomatic, fast, and fully compatible with the standard Ink JSON format.
 
 ## 📖 Origin & Attribution
 
 This project is a derivative work, explicitly based on the architectural foundations of **[blade-ink](https://github.com/bladecoder/blade-ink)**.
 
-We owe a significant debt of gratitude to **[bladecoder](https://github.com/bladecoder)** and the `blade-ink` contributors. Their robust Java implementation served as the primary reference for this port, ensuring that `go-ink` benefits from the stability and logic verifications of its predecessor.
+We owe a significant debt of gratitude to **[bladecoder](https://github.com/bladecoder)** and the `blade-ink` contributors. Their robust Java implementation served as the primary reference for this port, ensuring that `ink-go` benefits from the stability and logic verifications of its predecessor.
 
 We also acknowledge **[Inkle](https://www.inklestudios.com/)** for creating the Ink language and the original C# runtime that started it all.
 
@@ -54,7 +54,7 @@ I built ink-go to strike a balance between those two extremes.
 
 ## ✅ Conformance
 
-`go-ink` is built to be strictly compliant with the Ink language specification. It has been verified against the standard **Ink Conformance Test Suite**.
+`ink-go` is built to be strictly compliant with the Ink language specification. It has been verified against the standard **Ink Conformance Test Suite**.
 
 **Current Support:**
 * **Flow Control:** Knots, Stitches, Diverts (`->`), and Tunnels.
@@ -66,14 +66,14 @@ I built ink-go to strike a balance between those two extremes.
 ## 📦 Installation
 
 ```bash
-go get [github.com/your-username/go-ink](https://github.com/your-username/go-ink)
+go get github.com/samdammers/ink-go
 ```
 
 ## 🚀 Usage
 
 Here is a minimal example of how to load a story and play it line-by-line:
 
-```
+```go
 package main
 
 import (
@@ -81,7 +81,7 @@ import (
 	"log"
 	"os"
 
-	"[github.com/your-username/go-ink/ink](https://github.com/your-username/go-ink/ink)"
+	"github.com/samdammers/ink-go/ink"
 )
 
 func main() {
@@ -106,11 +106,11 @@ func main() {
 		}
 		fmt.Print(text)
 	}
-    
-    // 4. Check for Choices
-    if len(story.CurrentChoices()) > 0 {
-        // Handle choices...
-    }
+
+	// 4. Check for Choices
+	if len(story.GetCurrentChoices()) > 0 {
+		// Handle choices, e.g. story.ChooseChoiceIndex(0)
+	}
 }
 ```
 

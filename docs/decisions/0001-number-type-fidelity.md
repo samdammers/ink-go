@@ -8,7 +8,7 @@ In Ink, variables are dynamically typed. A variable can check if it is explicitl
 VAR x = 5.0
 ```
 
-Internally, the `go-ink` engine represents this as a `*FloatValue` with value `5.0`.
+Internally, the `ink-go` engine represents this as a `*FloatValue` with value `5.0`.
 
 When saving the game state, the engine serializes this data to JSON. The JSON specification (and Go's standard `encoding/json` library) does not distinguish between distinct integer and float types; it simply has a `Number` type.
 
