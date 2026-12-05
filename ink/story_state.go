@@ -30,7 +30,6 @@ type StoryState struct {
 
 	OutputStreamDirty     bool
 	OutputStreamTagsDirty bool
-	CurrentTags           []string
 	CurrentErrors         []string
 	CurrentWarnings       []string
 }
@@ -535,12 +534,69 @@ func (ss *StoryState) PopFromOutputStream(count int) {
 // CurrentText returns the text in the output stream, with whitespace tidied.
 func (ss *StoryState) CurrentText() string {
 	var sb strings.Builder
+	inTag := false
 	for _, obj := range ss.CurrentFlow.OutputStream {
-		if text, ok := obj.(*StringValue); ok {
-			sb.WriteString(text.Value)
+		switch content := obj.(type) {
+		case *StringValue:
+			// The text of a tag isn't part of the line
+			if !inTag {
+				sb.WriteString(content.Value)
+			}
+		case *ControlCommand:
+			switch content.CommandType {
+			case CommandTypeBeginTag:
+				inTag = true
+			case CommandTypeEndTag:
+				inTag = false
+			}
 		}
 	}
 	return cleanOutputWhitespace(sb.String())
+}
+
+// GetCurrentTags returns the tags of the line that Continue produced. In the
+// output stream a tag is the text between a BeginTag and an EndTag command;
+// stories from older compilers hold whole Tag objects instead.
+func (ss *StoryState) GetCurrentTags() []string {
+	tags := make([]string, 0)
+	inTag := false
+	var sb strings.Builder
+
+	finishTag := func() {
+		if sb.Len() > 0 {
+			tags = append(tags, cleanOutputWhitespace(sb.String()))
+			sb.Reset()
+		}
+	}
+
+	for _, obj := range ss.CurrentFlow.OutputStream {
+		switch content := obj.(type) {
+		case *ControlCommand:
+			switch content.CommandType {
+			case CommandTypeBeginTag:
+				// A tag that starts inside another ends it
+				if inTag {
+					finishTag()
+				}
+				inTag = true
+			case CommandTypeEndTag:
+				finishTag()
+				inTag = false
+			}
+		case *StringValue:
+			if inTag {
+				sb.WriteString(content.Value)
+			}
+		case *Tag:
+			// The text of a Tag object has its whitespace cleaned already
+			if !inTag && content.Text != "" {
+				tags = append(tags, content.Text)
+			}
+		}
+	}
+	finishTag()
+
+	return tags
 }
 
 // cleanOutputWhitespace cleans inline whitespace in the following way:
@@ -629,7 +685,6 @@ func (ss *StoryState) Copy() *StoryState {
 	cp.VariablesState = ss.VariablesState.Copy(cp.CallStack)
 
 	cp.EvaluationStack = append([]RuntimeObject(nil), ss.EvaluationStack...)
-	cp.CurrentTags = append([]string(nil), ss.CurrentTags...)
 	cp.CurrentErrors = append([]string(nil), ss.CurrentErrors...)
 	cp.CurrentWarnings = append([]string(nil), ss.CurrentWarnings...)
 
