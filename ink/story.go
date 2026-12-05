@@ -2,6 +2,7 @@ package ink
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -21,9 +22,17 @@ type ExternalFunction func(args []any) (any, error)
 //
 //nolint:gocognit
 func NewStory(jsonString string) (*Story, error) {
+	// UseNumber keeps the difference between "4" and "4.0", which ink needs:
+	// one is an int and the other a float.
 	var root map[string]any
-	if err := json.Unmarshal([]byte(jsonString), &root); err != nil {
+	decoder := json.NewDecoder(strings.NewReader(strings.TrimPrefix(jsonString, "\ufeff")))
+	decoder.UseNumber()
+	if err := decoder.Decode(&root); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal json: %w", err)
+	}
+
+	if err := checkInkVersion(root); err != nil {
+		return nil, err
 	}
 
 	listDefsOrigin := NewListDefinitionsOrigin(nil)
@@ -37,8 +46,8 @@ func NewStory(jsonString string) (*Story, error) {
 				}
 				items := make(map[string]int)
 				for itemName, itemVal := range itemsMap {
-					if val, ok := itemVal.(float64); ok {
-						items[itemName] = int(val)
+					if val, ok := jsonInt(itemVal); ok {
+						items[itemName] = val
 					}
 				}
 				defs = append(defs, NewListDefinition(name, items))
@@ -94,13 +103,110 @@ func (s *Story) GetListDefinitions() *ListDefinitionsOrigin {
 	return s.ListDefinitions
 }
 
-// Continue continues the story evaluation.
+// Continue continues the story evaluation and returns the next line of text.
+//
+// If the story content causes an error, e.g. an operator used on a type that
+// doesn't support it, the story ends, the error is recorded (see HasError and
+// GetCurrentErrors) and Continue returns the text produced so far along with
+// a non-nil error. Recorded errors stay until ResetErrors is called.
 func (s *Story) Continue() (string, error) {
 	err := s.continueInternal(0)
 	if err != nil {
 		return "", err
 	}
-	return s.CurrentText(), nil
+	return s.CurrentText(), s.errorSummary()
+}
+
+// errorSummary describes the errors recorded on the state as a single error,
+// or returns nil if there are none.
+func (s *Story) errorSummary() error {
+	storyErrors := s.state.GetCurrentErrors()
+	if len(storyErrors) == 0 {
+		return nil
+	}
+	plural := "s"
+	if len(storyErrors) == 1 {
+		plural = ""
+	}
+	return &StoryException{
+		Message: fmt.Sprintf("Ink had %d error%s. The first issue was: %s", len(storyErrors), plural, storyErrors[0]),
+	}
+}
+
+// HasError reports whether the story has recorded any errors.
+func (s *Story) HasError() bool {
+	return s.state.HasError()
+}
+
+// GetCurrentErrors returns the errors recorded while the story ran.
+func (s *Story) GetCurrentErrors() []string {
+	return s.state.GetCurrentErrors()
+}
+
+// HasWarning reports whether the story has recorded any warnings.
+func (s *Story) HasWarning() bool {
+	return s.state.HasWarning()
+}
+
+// GetCurrentWarnings returns the warnings recorded while the story ran.
+func (s *Story) GetCurrentWarnings() []string {
+	return s.state.GetCurrentWarnings()
+}
+
+// ResetErrors clears the recorded errors and warnings.
+func (s *Story) ResetErrors() {
+	s.state.CurrentErrors = nil
+	s.state.CurrentWarnings = nil
+}
+
+// addError records an error in the story content and ends the story, as the
+// reference runtimes do: carrying on after a failed operation would only
+// produce nonsense.
+func (s *Story) addError(message string) {
+	if pointer := s.state.GetCurrentPointer(); !pointer.IsNull() {
+		message = fmt.Sprintf("RUNTIME ERROR: (%s): %s", pointer.Path().String(), message)
+	} else {
+		message = "RUNTIME ERROR: " + message
+	}
+	s.state.AddError(message)
+	s.state.ForceEnd()
+}
+
+// BuildStringOfHierarchy returns a readable dump of the story's content
+// tree, for debugging.
+func (s *Story) BuildStringOfHierarchy() string {
+	return s.MainContent.BuildStringOfHierarchy()
+}
+
+// GetVariablesState returns the story's global variables.
+func (s *Story) GetVariablesState() *VariablesState {
+	return s.state.GetVariablesState()
+}
+
+const (
+	// inkVersionCurrent is the version of the compiled ink format that this
+	// runtime is written against.
+	inkVersionCurrent = 21
+	// inkVersionMinimumCompatible is the oldest format that can be loaded.
+	inkVersionMinimumCompatible = 18
+)
+
+func checkInkVersion(root map[string]any) error {
+	versionToken, ok := root["inkVersion"]
+	if !ok {
+		return errors.New("ink version number not found. Are you sure it's a valid .ink.json file?")
+	}
+	version, ok := jsonInt(versionToken)
+	if !ok {
+		return fmt.Errorf("ink version number is not a number: %v", versionToken)
+	}
+	if version > inkVersionCurrent {
+		return errors.New("version of ink used to build story was newer than the current version of the engine")
+	}
+	if version < inkVersionMinimumCompatible {
+		return errors.New("version of ink used to build story is too old to be loaded by this version of the engine")
+	}
+	return nil
 }
 
 // ContinueMaximally continues the story until it stops (e.g. at a choice or end).
@@ -139,14 +245,11 @@ func (s *Story) CurrentText() string {
 				isNewline = v.isNewline
 				isInlineWhitespace = v.isInlineWhitespace
 			case *IntValue:
-				txt = fmt.Sprintf("%d", v.Value)
+				txt = v.String()
 			case *FloatValue:
-				txt = fmt.Sprintf("%v", v.Value)
+				txt = v.String()
 			case *ListValue:
-				val, _ := v.Cast(ValueTypeString)
-				if sv, ok := val.(*StringValue); ok {
-					txt = sv.Value
-				}
+				txt = v.String()
 			case *BoolValue:
 				txt = v.String()
 			case *Void:
@@ -590,8 +693,6 @@ func (s *Story) PointerAtPath(path *Path) Pointer {
 
 	var currentObj RuntimeObject = s.MainContent
 
-	// fmt.Printf("DEBUG: Resolving Path: %s\n", path.String())
-
 	for _, component := range path.Components {
 		// If current object is a container, try to find child
 		container, isContainer := currentObj.(*Container)
@@ -617,13 +718,11 @@ func (s *Story) PointerAtPath(path *Path) Pointer {
 				}
 			}
 
-			fmt.Printf("DEBUG: PointerAtPath failed. CurrentObj is not container. Type: %T. Path: %s. Component: %s\n", currentObj, path.String(), component.String())
 			return NullPointer
 		}
 
 		child, err := container.ContentAtPathComponent(component)
 		if err != nil {
-			fmt.Printf("DEBUG: PointerAtPath failed at component '%s' (Path: %s). Error: %v. Keys in container: %v\n", component, path.String(), err, keys(container.NamedContent))
 			return NullPointer
 		}
 		currentObj = child
@@ -724,6 +823,14 @@ func (s *Story) performControlCommand(evalCommand *ControlCommand) bool {
 		}
 		s.state.SetCurrentPointer(NullPointer)
 		return true
+	case CommandTypeChoiceCount, CommandTypeTurns, CommandTypeTurnsSince, CommandTypeReadCount,
+		CommandTypeRandom, CommandTypeSeedRandom, CommandTypeVisitIndex, CommandTypeSequenceShuffleIndex,
+		CommandTypeListFromInt, CommandTypeListRange, CommandTypeListRandom,
+		CommandTypeBeginTag, CommandTypeEndTag:
+		// Stories that use these load, but can't be run correctly yet. Say so
+		// rather than carry on and produce the wrong text.
+		s.addError(fmt.Sprintf("the control command '%s' is not supported by this runtime yet", evalCommand.CommandType))
+		return true
 	}
 	return true
 }
@@ -755,7 +862,7 @@ func (s *Story) performDivert(divert *Divert) bool {
 	if divert.IsExternal {
 		err := s.callExternalFunction(divert.TargetPath.String(), divert.ExternalArgs)
 		if err != nil {
-			fmt.Printf("Error calling external function %s: %v\n", divert.TargetPath.String(), err)
+			s.addError(err.Error())
 		}
 		return true
 	}
@@ -791,6 +898,17 @@ func (s *Story) performDivert(divert *Divert) bool {
 }
 
 func (s *Story) performVariableReference(varRef *VariableReference) bool {
+	// Explicit read count value
+	if varRef.PathForCount != nil {
+		container := s.PointerAtPath(s.absolutePath(varRef, varRef.PathForCount)).Container
+		if container == nil {
+			s.addError("read count target not found: " + varRef.PathForCount.String())
+			return true
+		}
+		s.state.PushEvaluationStack(NewIntValue(s.state.VisitCountForContainer(container)))
+		return true
+	}
+
 	val := s.state.GetVariablesState().GetVariableWithName(varRef.Name)
 	if val == nil {
 		s.state.AddWarning("Variable not found: " + varRef.Name)
@@ -820,8 +938,17 @@ func (s *Story) performNativeFunction(nativeFunc *NativeFunctionCall) bool {
 	}
 	result, err := nativeFunc.Call(params)
 	if err != nil {
+		s.addError(err.Error())
 		return true
 	}
 	s.state.PushEvaluationStack(result)
 	return true
+}
+
+// absolutePath resolves a path that may be relative to a piece of content.
+func (s *Story) absolutePath(obj RuntimeObject, path *Path) *Path {
+	if !path.IsRelative {
+		return path
+	}
+	return obj.GetPath().PathByAppendingPath(path)
 }

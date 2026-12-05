@@ -1,6 +1,10 @@
 package ink
 
-import "fmt"
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
 
 // Container is a node in the story hierarchy. It can contain other
 // RuntimeObjects.
@@ -153,4 +157,68 @@ func (c *Container) GetPathForContent(content RuntimeObject) (Component, error) 
 
 	// Not found
 	return Component{}, fmt.Errorf("child not found in container")
+}
+
+const spacesPerIndent = 4
+
+// BuildStringOfHierarchy returns a readable dump of the container and
+// everything in it, for debugging.
+func (c *Container) BuildStringOfHierarchy() string {
+	var sb strings.Builder
+	c.buildStringOfHierarchy(&sb, 0)
+	return sb.String()
+}
+
+func (c *Container) buildStringOfHierarchy(sb *strings.Builder, indentation int) {
+	indent := func() { sb.WriteString(strings.Repeat(" ", spacesPerIndent*indentation)) }
+
+	indent()
+	sb.WriteString("[")
+	if c.HasValidName() {
+		sb.WriteString(" ({" + c.name + "})")
+	}
+	sb.WriteString("\n")
+
+	indentation++
+
+	inContent := make(map[RuntimeObject]bool, len(c.Content))
+	for i, obj := range c.Content {
+		inContent[obj] = true
+		if container, ok := obj.(*Container); ok {
+			container.buildStringOfHierarchy(sb, indentation)
+		} else {
+			indent()
+			if str, ok := obj.(*StringValue); ok {
+				sb.WriteString("\"" + strings.ReplaceAll(str.Value, "\n", "\\n") + "\"")
+			} else {
+				fmt.Fprint(sb, obj)
+			}
+		}
+		if i != len(c.Content)-1 {
+			sb.WriteString(",")
+		}
+		sb.WriteString("\n")
+	}
+
+	onlyNamed := make([]string, 0, len(c.NamedContent))
+	for name, obj := range c.NamedContent {
+		if !inContent[obj] {
+			onlyNamed = append(onlyNamed, name)
+		}
+	}
+	if len(onlyNamed) > 0 {
+		sort.Strings(onlyNamed)
+		indent()
+		sb.WriteString("-- named: --\n")
+		for _, name := range onlyNamed {
+			if container, ok := c.NamedContent[name].(*Container); ok {
+				container.buildStringOfHierarchy(sb, indentation)
+				sb.WriteString("\n")
+			}
+		}
+	}
+
+	indentation--
+	indent()
+	sb.WriteString("]")
 }
