@@ -2,6 +2,7 @@ package ink
 
 import (
 	"errors"
+	"fmt"
 	"math/rand"
 	"sort"
 	"strings"
@@ -65,6 +66,7 @@ func (ss *StoryState) GoToStart() {
 
 	if ss.VariablesState == nil {
 		ss.VariablesState = NewVariablesState(flow.CallStack, ss.Story.GetListDefinitions())
+		ss.VariablesState.SetVariableChangedEvent(ss.Story.variableStateDidChange)
 	}
 	ss.setCurrentFlow(flow)
 
@@ -860,6 +862,80 @@ func (ss *StoryState) SetDidSafeExit(didSafeExit bool) {
 // GetVariablesState returns the variables state.
 func (ss *StoryState) GetVariablesState() *VariablesState {
 	return ss.VariablesState
+}
+
+// VisitCountAtPathString returns how many times the knot, stitch or labeled
+// content at a path, such as "knot.stitch", has been visited. It is an error
+// if there is no such content. The count is only kept for content that the
+// story itself reads the count of, unless the story was compiled to count
+// all visits (inklecate -c).
+func (ss *StoryState) VisitCountAtPathString(pathString string) (int, error) {
+	container := ss.Story.containerAtPath(NewPathFromString(pathString))
+	if container == nil {
+		return 0, fmt.Errorf("content not found at path: %s", pathString)
+	}
+	return ss.VisitCountForContainer(container), nil
+}
+
+// StartFunctionEvaluationFromGame prepares the state to run an ink function
+// that game code has asked for: it is pushed on the call stack with a marker,
+// so that the story stops when the function is done.
+func (ss *StoryState) StartFunctionEvaluationFromGame(funcContainer *Container, arguments []any) error {
+	ss.GetCallStack().Push(PushPopTypeFunctionEvaluationFromGame, len(ss.EvaluationStack), 0)
+	ss.GetCallStack().CurrentElement().CurrentPointer = StartOf(funcContainer)
+
+	return ss.PassArgumentsToEvaluationStack(arguments)
+}
+
+// PassArgumentsToEvaluationStack puts the arguments of an ink function on
+// the evaluation stack, where the function expects to find them.
+func (ss *StoryState) PassArgumentsToEvaluationStack(arguments []any) error {
+	for _, argument := range arguments {
+		value := CreateValue(argument)
+		if value == nil {
+			return fmt.Errorf("ink arguments must be int, float, string, bool or *List. Argument was %T", argument)
+		}
+		ss.PushEvaluationStack(value)
+	}
+	return nil
+}
+
+// CompleteFunctionEvaluationFromGame finishes an ink function that was
+// started with StartFunctionEvaluationFromGame and returns what it returned,
+// as a plain Go value, or nil if it returned nothing.
+func (ss *StoryState) CompleteFunctionEvaluationFromGame() (any, error) {
+	callStack := ss.GetCallStack()
+	if !callStack.ElementIsEvaluateFromGame() {
+		return nil, storyErrorf("Expected external function evaluation to be complete")
+	}
+	originalEvaluationStackHeight := callStack.CurrentElement().EvaluationStackHeightWhenPushed
+
+	// Do we have a returned value? Potentially pop multiple values off the
+	// stack, in case we need to clean up after ourselves (e.g. caller of
+	// EvaluateFunction may have passed too many arguments, and we currently
+	// have no way to check for that)
+	var returnedObj RuntimeObject
+	for len(ss.EvaluationStack) > originalEvaluationStackHeight {
+		poppedObj := ss.PopEvaluationStack()
+		if returnedObj == nil {
+			returnedObj = poppedObj
+		}
+	}
+
+	// Finally, pop the external function evaluation
+	if err := callStack.Pop(PushPopTypeFunctionEvaluationFromGame); err != nil {
+		return nil, err
+	}
+
+	// What did we get back? Divert targets are returned as the text of their
+	// path; other values as their own type.
+	switch returned := returnedObj.(type) {
+	case *DivertTargetValue:
+		return returned.GetTargetPath().String(), nil
+	case Value:
+		return returned.GetValueObject(), nil
+	}
+	return nil, nil
 }
 
 // VisitCountForContainer returns the visit count for a container.
