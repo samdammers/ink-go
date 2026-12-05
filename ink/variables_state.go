@@ -192,21 +192,24 @@ func (vs *VariablesState) GetContextIndexOfVariableNamed(name string) int {
 	return vs.CallStack.ContextForVariableNamed(name)
 }
 
-// Copy creates a deep copy.
+// Copy creates a copy of the variables that uses another callstack for its
+// temporary variables. The values themselves are shared: they are never
+// changed once created, only replaced.
 func (vs *VariablesState) Copy(newCallStack *CallStack) *VariablesState {
 	cp := NewVariablesState(newCallStack, vs.ListDefsOrigin)
 	for k, v := range vs.GlobalVariables {
-		// TODO: Deep copy runtime object? Value.Copy()?
-		// Assuming immutable or copy method exists
-		// In Go-Ink, RuntimeObject doesn't strictly have Copy() yet in interface?
-		// Value interface extends RuntimeObject.
-		// VariablePointerValue has Copy().
-		// We should probably rely on immutability for simple values or check specific types.
-		// For now, simple assignment. Values should be treated as values.
-		cp.GlobalVariables[k] = v // Shallow copy of map value (pointer)
-		// If v is mutable, we might need v.Copy().
+		cp.GlobalVariables[k] = v
 	}
-	// TODO: Default globals, patch, etc.
+	cp.DefaultGlobalVariables = vs.DefaultGlobalVariables
+	cp.Patch = vs.Patch
+	cp.variableChangedEvent = vs.variableChangedEvent
+	cp.batchObservingVariableChanges = vs.batchObservingVariableChanges
+	if vs.changedVariablesForBatchObs != nil {
+		cp.changedVariablesForBatchObs = make(map[string]struct{}, len(vs.changedVariablesForBatchObs))
+		for k := range vs.changedVariablesForBatchObs {
+			cp.changedVariablesForBatchObs[k] = struct{}{}
+		}
+	}
 	return cp
 }
 

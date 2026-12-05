@@ -171,6 +171,12 @@ func (sv *StringValue) GetIsNewline() bool {
 	return sv.isNewline
 }
 
+// IsNonWhitespace returns true if the string has visible content, i.e. it is
+// neither a line break nor only spaces and tabs.
+func (sv *StringValue) IsNonWhitespace() bool {
+	return !sv.isNewline && !sv.isInlineWhitespace
+}
+
 // String returns the string itself.
 func (sv *StringValue) String() string {
 	return sv.Value

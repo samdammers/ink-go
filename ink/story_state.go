@@ -3,6 +3,7 @@ package ink
 import (
 	"fmt"
 	"math/rand"
+	"strings"
 )
 
 // StoryState represents the state of the story.
@@ -124,6 +125,10 @@ func (ss *StoryState) SetDivertedPointer(p Pointer) {
 
 // PopCallStack pops the call stack.
 func (ss *StoryState) PopCallStack(popType PushPopType) error {
+	if ss.GetCallStack().CurrentElement().Type == PushPopTypeFunction {
+		ss.trimWhitespaceFromFunctionEnd()
+	}
+
 	// Security Check: Clean up stack after tunnels to prevent "Dirty Stack" bugs
 	var heightWhenPushed int
 	if popType == PushPopTypeTunnel {
@@ -188,23 +193,435 @@ func (ss *StoryState) PeekEvaluationStack() RuntimeObject {
 	return ss.EvaluationStack[len(ss.EvaluationStack)-1]
 }
 
-// OutputStreamEndsInNewline checks if the output stream ends in a newline.
+// OutputStreamEndsInNewline reports whether the last visible thing in the
+// output stream is a line break, ignoring trailing spaces.
 func (ss *StoryState) OutputStreamEndsInNewline() bool {
-	if len(ss.CurrentFlow.OutputStream) == 0 {
-		return false
-	}
-	lastObj := ss.CurrentFlow.OutputStream[len(ss.CurrentFlow.OutputStream)-1]
-	if strVal, ok := lastObj.(*StringValue); ok {
-		return strVal.isNewline || strVal.Value == "\n"
+	stream := ss.CurrentFlow.OutputStream
+	for i := len(stream) - 1; i >= 0; i-- {
+		switch obj := stream[i].(type) {
+		case *ControlCommand: // e.g. BeginString
+			return false
+		case *StringValue:
+			if obj.isNewline {
+				return true
+			}
+			if obj.IsNonWhitespace() {
+				return false
+			}
+		}
 	}
 	return false
 }
 
-// PushToOutputStream pushes an object to the output stream.
+// OutputStreamContainsContent reports whether any text has been output yet.
+func (ss *StoryState) OutputStreamContainsContent() bool {
+	for _, obj := range ss.CurrentFlow.OutputStream {
+		if _, ok := obj.(*StringValue); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// InStringEvaluation reports whether the story is part way through building
+// a string, i.e. between a BeginString and its EndString.
+func (ss *StoryState) InStringEvaluation() bool {
+	stream := ss.CurrentFlow.OutputStream
+	for i := len(stream) - 1; i >= 0; i-- {
+		if cmd, ok := stream[i].(*ControlCommand); ok && cmd.CommandType == CommandTypeBeginString {
+			return true
+		}
+	}
+	return false
+}
+
+// PushToOutputStream adds content to the output stream.
+//
+// Text is first split so that leading and trailing line breaks are separate
+// objects, e.g. "\n  hello \n" becomes "\n", "hello" and "\n". That makes it
+// simple to trim whitespace and line breaks around glue and at the start and
+// end of functions.
 func (ss *StoryState) PushToOutputStream(obj RuntimeObject) {
-	// Javas implementation simply adds to list
-	ss.CurrentFlow.OutputStream = append(ss.CurrentFlow.OutputStream, obj)
+	if text, ok := obj.(*StringValue); ok {
+		if parts := trySplittingHeadTailWhitespace(text); parts != nil {
+			for _, part := range parts {
+				ss.pushToOutputStreamIndividual(part)
+			}
+			ss.OutputStreamDirty = true
+			return
+		}
+	}
+	ss.pushToOutputStreamIndividual(obj)
+}
+
+// trySplittingHeadTailWhitespace splits the line breaks at the start and end
+// of a string into separate objects. It returns nil if there are none.
+//
+// At the start and end of the string, split out the new lines like so:
+//
+//	"  \n  \n     \n  the string \n is awesome \n     \n     "
+//	    ^-----------^                           ^-------^
+//
+// Excess newlines are converted into single newlines, and spaces discarded.
+// Outside spaces are significant and retained. "Interior" newlines within
+// the main string are ignored, since this is for the purpose of gluing only.
+func trySplittingHeadTailWhitespace(single *StringValue) []*StringValue {
+	str := single.Value
+
+	headFirstNewlineIdx, headLastNewlineIdx := leadingNewlineRun(str)
+	tailFirstNewlineIdx, tailLastNewlineIdx := trailingNewlineRun(str)
+
+	// No splitting to be done?
+	if headFirstNewlineIdx == -1 && tailLastNewlineIdx == -1 {
+		return nil
+	}
+
+	var parts []*StringValue
+	innerStrStart := 0
+	innerStrEnd := len(str)
+
+	if headFirstNewlineIdx != -1 {
+		if headFirstNewlineIdx > 0 {
+			parts = append(parts, NewStringValue(str[:headFirstNewlineIdx]))
+		}
+		parts = append(parts, NewStringValue("\n"))
+		innerStrStart = headLastNewlineIdx + 1
+	}
+
+	if tailLastNewlineIdx != -1 {
+		innerStrEnd = tailFirstNewlineIdx
+	}
+
+	if innerStrEnd > innerStrStart {
+		parts = append(parts, NewStringValue(str[innerStrStart:innerStrEnd]))
+	}
+
+	if tailLastNewlineIdx != -1 && tailFirstNewlineIdx > headLastNewlineIdx {
+		parts = append(parts, NewStringValue("\n"))
+		if tailLastNewlineIdx < len(str)-1 {
+			parts = append(parts, NewStringValue(str[tailLastNewlineIdx+1:]))
+		}
+	}
+
+	return parts
+}
+
+// leadingNewlineRun returns the positions of the first and last line break
+// in the whitespace that starts str, or -1 for both if there is none.
+func leadingNewlineRun(str string) (first, last int) {
+	first, last = -1, -1
+	for i := 0; i < len(str); i++ {
+		switch str[i] {
+		case '\n':
+			if first == -1 {
+				first = i
+			}
+			last = i
+		case ' ', '\t':
+		default:
+			return first, last
+		}
+	}
+	return first, last
+}
+
+// trailingNewlineRun returns the positions of the first and last line break
+// in the whitespace that ends str, or -1 for both if there is none.
+func trailingNewlineRun(str string) (first, last int) {
+	first, last = -1, -1
+	for i := len(str) - 1; i >= 0; i-- {
+		switch str[i] {
+		case '\n':
+			if last == -1 {
+				last = i
+			}
+			first = i
+		case ' ', '\t':
+		default:
+			return first, last
+		}
+	}
+	return first, last
+}
+
+// pushToOutputStreamIndividual adds one object to the output stream, applying
+// the rules for glue and for whitespace at the start of a function.
+func (ss *StoryState) pushToOutputStreamIndividual(obj RuntimeObject) {
+	includeInOutput := true
+
+	switch content := obj.(type) {
+	case *Glue:
+		// New glue, so chomp away any whitespace from the end of the stream
+		ss.trimNewlinesFromOutputStream()
+	case *StringValue:
+		includeInOutput = ss.shouldOutputText(content)
+	}
+
+	if includeInOutput {
+		ss.CurrentFlow.OutputStream = append(ss.CurrentFlow.OutputStream, obj)
+		ss.OutputStreamDirty = true
+	}
+}
+
+// shouldOutputText decides whether a piece of text belongs in the output
+// stream, and tidies up the stream for it. New text is either:
+//   - the text that ends the effect of glue or of the start of a function,
+//   - a line break that isn't wanted because of them, or
+//   - a line break that would only repeat one that is already there.
+func (ss *StoryState) shouldOutputText(text *StringValue) bool {
+	functionTrimIndex, glueTrimIndex := ss.outputTrimIndices()
+
+	// Where is the most aggressive (earliest) trim point?
+	trimIndex := functionTrimIndex
+	if glueTrimIndex != -1 && (functionTrimIndex == -1 || glueTrimIndex < functionTrimIndex) {
+		trimIndex = glueTrimIndex
+	}
+
+	// Not trimming: de-duplicate newlines, and don't ever lead with a newline
+	if trimIndex == -1 {
+		return !text.isNewline || (!ss.OutputStreamEndsInNewline() && ss.OutputStreamContainsContent())
+	}
+
+	// While trimming, we want to throw all newlines away,
+	// whether due to glue or the start of a function
+	if text.isNewline {
+		return false
+	}
+
+	// Able to completely reset when normal text is pushed
+	if text.IsNonWhitespace() {
+		if glueTrimIndex > -1 {
+			ss.removeExistingGlue()
+		}
+		if functionTrimIndex > -1 {
+			ss.endFunctionStartTrimming()
+		}
+	}
+	return true
+}
+
+// outputTrimIndices finds where in the output stream whitespace is being
+// trimmed from: the start of the current function call and the latest glue.
+// Either is -1 when it does not apply.
+func (ss *StoryState) outputTrimIndices() (functionTrimIndex, glueTrimIndex int) {
+	stream := ss.CurrentFlow.OutputStream
+
+	// Where does the current function call begin?
+	functionTrimIndex = -1
+	if currEl := ss.GetCallStack().CurrentElement(); currEl.Type == PushPopTypeFunction {
+		functionTrimIndex = currEl.FunctionStartInOutputStream
+	}
+
+	// Do 2 things:
+	//  - Find latest glue
+	//  - Check whether we're in the middle of string evaluation
+	// If we're in string eval within the current function, we don't want to
+	// trim back further than the length of the current string.
+	for i := len(stream) - 1; i >= 0; i-- {
+		switch o := stream[i].(type) {
+		case *Glue:
+			return functionTrimIndex, i
+		case *ControlCommand:
+			if o.CommandType == CommandTypeBeginString {
+				if i >= functionTrimIndex {
+					functionTrimIndex = -1
+				}
+				return functionTrimIndex, -1
+			}
+		}
+	}
+	return functionTrimIndex, -1
+}
+
+// endFunctionStartTrimming tells every function on the call stack that proper
+// text has been seen, so trimming whitespace at their start is done.
+func (ss *StoryState) endFunctionStartTrimming() {
+	elements := ss.GetCallStack().Elements()
+	for i := len(elements) - 1; i >= 0; i-- {
+		if elements[i].Type != PushPopTypeFunction {
+			break
+		}
+		elements[i].FunctionStartInOutputStream = -1
+	}
+}
+
+// trimNewlinesFromOutputStream removes the line breaks, and the whitespace
+// after them, from the end of the stream. It is what glue does to the text
+// on its left.
+func (ss *StoryState) trimNewlinesFromOutputStream() {
+	stream := ss.CurrentFlow.OutputStream
+	removeWhitespaceFrom := -1
+
+	// Work back from the end, and try to find the point where we need to
+	// start removing content: there can be whitespace or newlines, but as
+	// soon as other content is hit, stop.
+back:
+	for i := len(stream) - 1; i >= 0; i-- {
+		switch obj := stream[i].(type) {
+		case *ControlCommand:
+			break back
+		case *StringValue:
+			if obj.IsNonWhitespace() {
+				break back
+			}
+			if obj.isNewline {
+				removeWhitespaceFrom = i
+			}
+		}
+	}
+
+	// Remove the whitespace
+	if removeWhitespaceFrom >= 0 {
+		kept := stream[:removeWhitespaceFrom]
+		for _, obj := range stream[removeWhitespaceFrom:] {
+			if _, isText := obj.(*StringValue); !isText {
+				kept = append(kept, obj)
+			}
+		}
+		ss.CurrentFlow.OutputStream = kept
+	}
+
 	ss.OutputStreamDirty = true
+}
+
+// removeExistingGlue removes the glue at the end of the stream. Glue is only
+// needed until the next real text arrives.
+func (ss *StoryState) removeExistingGlue() {
+	stream := ss.CurrentFlow.OutputStream
+	for i := len(stream) - 1; i >= 0; i-- {
+		switch stream[i].(type) {
+		case *Glue:
+			stream = append(stream[:i], stream[i+1:]...)
+		case *ControlCommand: // e.g. BeginString
+			ss.CurrentFlow.OutputStream = stream
+			ss.OutputStreamDirty = true
+			return
+		}
+	}
+	ss.CurrentFlow.OutputStream = stream
+	ss.OutputStreamDirty = true
+}
+
+// PopFromOutputStream removes the last count objects from the output stream.
+func (ss *StoryState) PopFromOutputStream(count int) {
+	stream := ss.CurrentFlow.OutputStream
+	ss.CurrentFlow.OutputStream = stream[:len(stream)-count]
+	ss.OutputStreamDirty = true
+}
+
+// CurrentText returns the text in the output stream, with whitespace tidied.
+func (ss *StoryState) CurrentText() string {
+	var sb strings.Builder
+	for _, obj := range ss.CurrentFlow.OutputStream {
+		if text, ok := obj.(*StringValue); ok {
+			sb.WriteString(text.Value)
+		}
+	}
+	return cleanOutputWhitespace(sb.String())
+}
+
+// cleanOutputWhitespace cleans inline whitespace in the following way:
+//   - Removes all whitespace from the start and end of line (including just before a \n)
+//   - Turns all consecutive space and tab runs into single spaces (HTML style)
+func cleanOutputWhitespace(str string) string {
+	var sb strings.Builder
+	sb.Grow(len(str))
+
+	currentWhitespaceStart := -1
+	startOfLine := 0
+
+	for i := 0; i < len(str); i++ {
+		c := str[i]
+		isInlineWhitespace := c == ' ' || c == '\t'
+
+		if isInlineWhitespace && currentWhitespaceStart == -1 {
+			currentWhitespaceStart = i
+		}
+
+		if !isInlineWhitespace {
+			if c != '\n' && currentWhitespaceStart > 0 && currentWhitespaceStart != startOfLine {
+				sb.WriteByte(' ')
+			}
+			currentWhitespaceStart = -1
+		}
+
+		if c == '\n' {
+			startOfLine = i + 1
+		}
+
+		if !isInlineWhitespace {
+			sb.WriteByte(c)
+		}
+	}
+
+	return sb.String()
+}
+
+// trimWhitespaceFromFunctionEnd removes the whitespace and line breaks that a
+// function left at the end of its output, so that calling a function inline
+// doesn't break the line it is called from.
+func (ss *StoryState) trimWhitespaceFromFunctionEnd() {
+	functionStartPoint := max(ss.GetCallStack().CurrentElement().FunctionStartInOutputStream, 0)
+
+	// Trim whitespace from END of function call
+	stream := ss.CurrentFlow.OutputStream
+	for i := len(stream) - 1; i >= functionStartPoint; i-- {
+		obj := stream[i]
+		if _, isCommand := obj.(*ControlCommand); isCommand {
+			break
+		}
+		text, isText := obj.(*StringValue)
+		if !isText {
+			continue
+		}
+		if !text.isNewline && !text.isInlineWhitespace {
+			break
+		}
+		stream = append(stream[:i], stream[i+1:]...)
+		ss.OutputStreamDirty = true
+	}
+	ss.CurrentFlow.OutputStream = stream
+}
+
+// Copy returns an independent copy of the state. The story takes one each
+// time it reaches the end of a line, so that it can look ahead to see whether
+// the line really ends there and then come back.
+//
+// Runtime objects themselves are shared, not copied: values are never changed
+// once they have been created.
+func (ss *StoryState) Copy() *StoryState {
+	cp := *ss
+
+	cp.CurrentFlow = ss.CurrentFlow.Copy()
+	cp.CallStack = cp.CurrentFlow.CallStack
+	cp.NamedFlows = make(map[string]*Flow, len(ss.NamedFlows))
+	for name, flow := range ss.NamedFlows {
+		if flow == ss.CurrentFlow {
+			flow = cp.CurrentFlow
+		}
+		cp.NamedFlows[name] = flow
+	}
+	cp.AliveFlowNames = append([]string(nil), ss.AliveFlowNames...)
+
+	cp.VariablesState = ss.VariablesState.Copy(cp.CallStack)
+
+	cp.EvaluationStack = append([]RuntimeObject(nil), ss.EvaluationStack...)
+	cp.CurrentChoices = append([]*Choice(nil), ss.CurrentChoices...)
+	cp.GeneratedChoices = append([]*Choice(nil), ss.GeneratedChoices...)
+	cp.CurrentTags = append([]string(nil), ss.CurrentTags...)
+	cp.CurrentErrors = append([]string(nil), ss.CurrentErrors...)
+	cp.CurrentWarnings = append([]string(nil), ss.CurrentWarnings...)
+
+	cp.VisitCounts = make(map[*Container]int, len(ss.VisitCounts))
+	for container, count := range ss.VisitCounts {
+		cp.VisitCounts[container] = count
+	}
+	cp.TurnIndices = make(map[*Container]int, len(ss.TurnIndices))
+	for container, index := range ss.TurnIndices {
+		cp.TurnIndices[container] = index
+	}
+
+	return &cp
 }
 
 // GetOutputStream returns the current flow's output stream.
