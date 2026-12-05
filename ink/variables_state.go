@@ -3,6 +3,7 @@ package ink
 import (
 	"errors"
 	"fmt"
+	"sort"
 )
 
 // VariableChangedFunc is a callback for variable changes.
@@ -93,15 +94,52 @@ func (vs *VariablesState) SetGlobal(name string, value RuntimeObject) {
 
 	vs.GlobalVariables[name] = value
 
-	if exists && oldValue != value { // TODO: Value equality check?
-		if vs.variableChangedEvent != nil {
-			vs.variableChangedEvent(name, value)
+	if vs.variableChangedEvent == nil || (exists && oldValue == value) {
+		return
+	}
+
+	// While the story is running, the changes are collected and reported
+	// when it stops. Otherwise, e.g. for a change made by game code, they are
+	// reported straight away.
+	if vs.batchObservingVariableChanges {
+		if vs.changedVariablesForBatchObs != nil {
+			vs.changedVariablesForBatchObs[name] = struct{}{}
 		}
-		if vs.batchObservingVariableChanges {
-			if vs.changedVariablesForBatchObs != nil {
-				vs.changedVariablesForBatchObs[name] = struct{}{}
-			}
-		}
+		return
+	}
+	vs.variableChangedEvent(name, value)
+}
+
+// SetVariableChangedEvent sets the function that is told when a global
+// variable is given a new value.
+func (vs *VariablesState) SetVariableChangedEvent(event VariableChangedFunc) {
+	vs.variableChangedEvent = event
+}
+
+// SetBatchObservingVariableChanges starts or stops collecting the changes to
+// global variables. When it stops, the variable changed event is called once
+// for each variable that changed in the meantime, with its latest value.
+func (vs *VariablesState) SetBatchObservingVariableChanges(batch bool) {
+	vs.batchObservingVariableChanges = batch
+	if batch {
+		vs.changedVariablesForBatchObs = make(map[string]struct{})
+		return
+	}
+
+	// Finished observing variables in a batch - now send notifications for
+	// changed variables all in one go.
+	changed := make([]string, 0, len(vs.changedVariablesForBatchObs))
+	for name := range vs.changedVariablesForBatchObs {
+		changed = append(changed, name)
+	}
+	vs.changedVariablesForBatchObs = nil
+
+	if vs.variableChangedEvent == nil {
+		return
+	}
+	sort.Strings(changed)
+	for _, name := range changed {
+		vs.variableChangedEvent(name, vs.GlobalVariables[name])
 	}
 }
 

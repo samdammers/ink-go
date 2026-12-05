@@ -109,4 +109,26 @@ func TestFunctionSpec(t *testing.T) {
 		assertEquals(t, "Rolling dice 3: 1.", textAt(t, text, 2))
 		assertEquals(t, "Rolling dice 4: 5.", textAt(t, text, 3))
 	})
+
+	// "- TestEvaluatingFunctionVariableStateBug"
+	runSpec(t, "evaluatingFunctionVariableStateBug", func(t *testing.T) {
+		json := readInkJSON(t, "testdata/function/evaluating-function-variablestate-bug.ink.json")
+		story := newStory(t, json)
+
+		assertEquals(t, "Start\n", continueStory(t, story))
+		assertEquals(t, "In tunnel.\n", continueStory(t, story))
+
+		funcResult, err := story.EvaluateFunction("function_to_evaluate")
+		if err != nil {
+			t.Fatalf("EvaluateFunction: %v", err)
+		}
+		// Java: Assert.assertEquals("RIGHT", (String) funcResult)
+		if funcResultString, ok := funcResult.(string); ok {
+			assertEquals(t, "RIGHT", funcResultString)
+		} else {
+			t.Errorf("expected \"RIGHT\", got %T %#v", funcResult, funcResult)
+		}
+
+		assertEquals(t, "End\n", continueStory(t, story))
+	})
 }
