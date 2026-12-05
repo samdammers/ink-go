@@ -55,11 +55,9 @@ func TestLogicEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Story error: %v", err)
 	}
-	// True is usually printed as "1"? Or "true"?
-	// NativeFunctionCall Equal returns NewIntValue(1).
-	// IntValue stringifies to "1".
-	if output != "1" {
-		t.Errorf("Mixed Equality failed: Expected '1', got '%s'", output)
+	// Comparisons yield a bool, which prints as "true", as in the reference runtimes.
+	if output != "true" {
+		t.Errorf("Mixed Equality failed: Expected 'true', got '%s'", output)
 	}
 
 	// 2. String Arithmetic ("val: " + 1)
