@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf16"
 )
 
 // Story is the main entry point for the ink runtime.
@@ -217,7 +218,7 @@ func checkInkVersion(root map[string]any) error {
 // ContinueMaximally continues the story until it stops (e.g. at a choice or end).
 func (s *Story) ContinueMaximally() (string, error) {
 	var sb strings.Builder
-	for s.canContinueInternal() {
+	for s.CanContinue() {
 		text, err := s.Continue()
 		if err != nil {
 			return sb.String(), err
@@ -248,14 +249,12 @@ func (s *Story) continueInternal(millisecsLimitAsync float64) error {
 	// Ensure root has path? GetPath initializes it if nil.
 	s.MainContent.GetPath()
 
+	s.state.DidSafeExit = false
 	s.state.ResetOutput()
 	s.stateSnapshotAtLastNewline = nil
 
-	// Step loop
-	outputStreamEndsInNewline := false
-	for s.canContinueInternal() {
-		var err error
-		outputStreamEndsInNewline, err = s.continueSingleStep()
+	for s.state.CanContinue() {
+		outputStreamEndsInNewline, err := s.continueSingleStep()
 		if err != nil {
 			return err
 		}
@@ -264,20 +263,44 @@ func (s *Story) continueInternal(millisecsLimitAsync float64) error {
 		}
 	}
 
-	// A line break at the very end of the content was held back in case
-	// something glued onto it. Nothing did, so nothing needs undoing.
-	s.stateSnapshotAtLastNewline = nil
-
-	// Move generated choices to current choices
-	if len(s.state.GeneratedChoices) > 0 {
-		s.state.CurrentChoices = append(s.state.CurrentChoices, s.state.GeneratedChoices...)
-		if s.state.CurrentFlow != nil {
-			s.state.CurrentFlow.CurrentChoices = append(s.state.CurrentFlow.CurrentChoices, s.state.GeneratedChoices...)
-		}
-		s.state.GeneratedChoices = make([]*Choice, 0)
+	// Need to rewind, due to evaluating further than we should?
+	if s.stateSnapshotAtLastNewline != nil {
+		s.state = s.stateSnapshotAtLastNewline
+		s.stateSnapshotAtLastNewline = nil
 	}
 
+	// Finished a section of content / reached a choice point?
+	if !s.state.CanContinue() {
+		s.checkEndOfContent()
+	}
+	s.state.DidSafeExit = false
+
 	return nil
+}
+
+// checkEndOfContent reports the story stopping somewhere that it shouldn't:
+// content has to finish with a choice, a "-> DONE" or an "-> END".
+func (s *Story) checkEndOfContent() {
+	callStack := s.state.GetCallStack()
+
+	if callStack.CanPopThread() {
+		s.addError("Thread available to pop, threads should always be flat by the end of evaluation?")
+	}
+
+	if len(s.state.GetGeneratedChoices()) > 0 || s.state.DidSafeExit {
+		return
+	}
+
+	switch {
+	case callStack.CanPopType(PushPopTypeTunnel):
+		s.addError("unexpectedly reached end of content. Do you need a '->->' to return from a tunnel?")
+	case callStack.CanPopType(PushPopTypeFunction):
+		s.addError("unexpectedly reached end of content. Do you need a '~ return'?")
+	case !callStack.CanPop():
+		s.addError("ran out of content. Do you need a '-> DONE' or '-> END'?")
+	default:
+		s.addError("unexpectedly reached end of content for unknown reason. Please debug compiler!")
+	}
 }
 
 // continueSingleStep runs one step of the story and reports whether the
@@ -293,6 +316,11 @@ func (s *Story) continueInternal(millisecsLimitAsync float64) error {
 func (s *Story) continueSingleStep() (bool, error) {
 	if err := s.step(); err != nil {
 		return false, err
+	}
+
+	// Run out of content and we have a default invisible choice that we can follow?
+	if !s.state.CanContinue() && !s.state.GetCallStack().ElementIsEvaluateFromGame() {
+		s.tryFollowDefaultInvisibleChoice()
 	}
 
 	// Don't save/rewind during string evaluation, which is e.g. used for choices
@@ -323,7 +351,7 @@ func (s *Story) continueSingleStep() (bool, error) {
 
 	// Current content ends in a newline - approaching end of our evaluation
 	if s.state.OutputStreamEndsInNewline() {
-		if s.canContinueInternal() {
+		if s.state.CanContinue() {
 			// If we can continue evaluation for a bit: create a snapshot in
 			// case we need to rewind. We're going to continue stepping in
 			// case we see glue or some non-text content such as choices.
@@ -368,168 +396,328 @@ func calculateNewlineOutputStateChange(prevText, currText string) outputStateCha
 	return outputNoChange
 }
 
-// CanContinueInternal checks if the story logic can continue stepping.
-func (s *Story) canContinueInternal() bool {
-	return !s.state.GetCurrentPointer().IsNull()
-}
-
 // CanContinue checks if the story has more content to yield immediately.
 // If true, the user can call Continue().
 func (s *Story) CanContinue() bool {
-	return s.canContinueInternal() && len(s.state.CurrentChoices) == 0
+	return s.state.CanContinue()
 }
 
+// tryFollowDefaultInvisibleChoice follows a fallback choice, if that is the
+// only kind of choice left. It reports whether it did.
+func (s *Story) tryFollowDefaultInvisibleChoice() bool {
+	allChoices := s.state.GetCurrentChoices()
+
+	// Is a default invisible choice the ONLY choice?
+	var invisibleChoices []*Choice
+	for _, c := range allChoices {
+		if c.IsInvisibleDefault {
+			invisibleChoices = append(invisibleChoices, c)
+		}
+	}
+	if len(invisibleChoices) == 0 || len(allChoices) > len(invisibleChoices) {
+		return false
+	}
+
+	choice := invisibleChoices[0]
+	callStack := s.state.GetCallStack()
+
+	// Invisible choice may have been generated on a different thread, in
+	// which case we need to restore it before we continue
+	if choice.ThreadAtGeneration != nil {
+		callStack.SetCurrentThread(choice.ThreadAtGeneration)
+	}
+
+	// If there's a chance that this state will be rolled back to before the
+	// invisible choice then make sure that the choice thread is left intact,
+	// and it isn't re-entered in an old state.
+	if s.stateSnapshotAtLastNewline != nil {
+		callStack.SetCurrentThread(callStack.ForkThread())
+	}
+
+	s.choosePath(choice.TargetPath, false)
+	return true
+}
+
+// choiceTargetPath returns the full path of the content that a choice point
+// leads to.
+func (s *Story) choiceTargetPath(choicePoint *ChoicePoint) *Path {
+	return s.absolutePath(choicePoint, NewPathFromString(choicePoint.PathStringOnChoice))
+}
+
+// popChoiceStringAndTags takes a piece of a choice's text off the evaluation
+// stack, along with any tags that were written inside it.
+func (s *Story) popChoiceStringAndTags(tags *[]string) string {
+	text := ""
+	if strVal, ok := s.state.PopEvaluationStack().(*StringValue); ok {
+		text = strVal.Value
+	}
+
+	for len(s.state.EvaluationStack) > 0 {
+		tag, ok := s.state.PeekEvaluationStack().(*Tag)
+		if !ok {
+			break
+		}
+		s.state.PopEvaluationStack()
+		// Popped in reverse order
+		*tags = append([]string{tag.Text}, *tags...)
+	}
+	return text
+}
+
+// processChoice turns a choice point into a choice for the player, or
+// returns nil if the choice shouldn't be offered.
 func (s *Story) processChoice(choicePoint *ChoicePoint) *Choice {
 	showChoice := true
 
-	// 1. Condition
+	// Don't create choice if choice point doesn't pass conditional
 	if choicePoint.HasCondition {
-		conditionValue := s.state.PopEvaluationStack()
-		if !s.IsTruthy(conditionValue) {
+		if !s.IsTruthy(s.state.PopEvaluationStack()) {
 			showChoice = false
 		}
 	}
 
 	startText := ""
 	choiceOnlyText := ""
-	// TODO: Implement support for choice tags.
+	tags := []string{}
 
-	// 2. Choice Only Content (Pop from stack)
 	if choicePoint.HasChoiceOnlyContent {
-		obj := s.state.PopEvaluationStack()
-		if strVal, ok := obj.(*StringValue); ok {
-			choiceOnlyText = strVal.Value
-		}
-		// TODO: Handle tags which might be popped too?
+		choiceOnlyText = s.popChoiceStringAndTags(&tags)
 	}
-
-	// 3. Start Content
 	if choicePoint.HasStartContent {
-		obj := s.state.PopEvaluationStack()
-		if strVal, ok := obj.(*StringValue); ok {
-			startText = strVal.Value
+		startText = s.popChoiceStringAndTags(&tags)
+	}
+
+	targetPath := s.choiceTargetPath(choicePoint)
+
+	// Don't create choice if player has already read this content
+	if choicePoint.OnceOnly {
+		if target := s.containerAtPath(targetPath); target != nil && s.visitCountForContainer(target) > 0 {
+			showChoice = false
 		}
 	}
 
+	// We go through the full process of creating the choice above so that we
+	// consume the content for it, since otherwise it'll be shown on the
+	// output stream.
 	if !showChoice {
 		return nil
 	}
 
-	text := startText + choiceOnlyText
-
 	choice := NewChoice()
-	choice.Text = text
-	choice.SetPathStringOnChoice(choicePoint.PathStringOnChoice)
-
-	// Resolve Absolute Path for Target
-	// ChoicePoint path is the base.
-	// TargetPath string is relative to it (usually).
-	cpPath := choicePoint.GetPath()
-	relPath := NewPathFromString(choicePoint.PathStringOnChoice)
-	choice.TargetPath = cpPath.PathByAppendingPath(relPath)
-
-	choice.Index = len(s.state.GeneratedChoices)
-	choice.SourcePath = cpPath.String()
-
-	// Flags
-	choice.OriginalThreadIndex = len(s.state.GetCallStack().Threads) - 1
+	choice.TargetPath = targetPath
+	choice.SourcePath = choicePoint.GetPath().String()
 	choice.IsInvisibleDefault = choicePoint.IsInvisibleDefault
+	choice.Tags = tags
 
-	s.state.GeneratedChoices = append(s.state.GeneratedChoices, choice)
+	// We need to capture the state of the callstack at the point where the
+	// choice was generated, since after the generation of this choice we may
+	// go on to pop out from a tunnel (possible if the choice was wrapped in a
+	// conditional), or we may pop out from a thread, at which point that
+	// thread is discarded. Fork clones the thread, gives it a new ID, but
+	// without affecting the thread stack itself.
+	choice.ThreadAtGeneration = s.state.GetCallStack().ForkThread()
+	choice.OriginalThreadIndex = choice.ThreadAtGeneration.ThreadIndex
+
+	// Set final text for the choice
+	choice.Text = strings.TrimFunc(startText+choiceOnlyText, func(r rune) bool { return r <= ' ' })
 
 	return choice
 }
 
-// GetCurrentChoices returns the list of current choices.
+// GetCurrentChoices returns the choices that the player can pick from. It is
+// empty while the story can continue.
 func (s *Story) GetCurrentChoices() []*Choice {
-	return s.state.CurrentChoices
+	// Don't include invisible choices for external usage.
+	choices := make([]*Choice, 0)
+	for _, c := range s.state.GetCurrentChoices() {
+		if !c.IsInvisibleDefault {
+			c.Index = len(choices)
+			choices = append(choices, c)
+		}
+	}
+	return choices
 }
 
-// ChoosePathString moves the instruction pointer to the path given by the string.
+// ChoosePathString moves the story to the content at a path, e.g. "knot" or
+// "knot.stitch". The call stack is reset, so the story carries on from there
+// as if it had been diverted.
 func (s *Story) ChoosePathString(path string) error {
 	p := NewPathFromString(path)
-	pointer := s.PointerAtPath(p)
-	if pointer.IsNull() {
+	if s.PointerAtPath(p).IsNull() {
 		return fmt.Errorf("path not found: %s", path)
 	}
-	s.state.SetCurrentPointer(pointer)
-	s.state.CurrentChoices = make([]*Choice, 0)
-	if s.state.CurrentFlow != nil {
-		s.state.CurrentFlow.CurrentChoices = make([]*Choice, 0)
-	}
+	s.state.ForceEnd()
+	s.choosePath(p, true)
 	return nil
 }
 
-// ChooseChoiceIndex chooses a choice by its index.
+// ChooseChoiceIndex chooses one of the choices returned by GetCurrentChoices.
 func (s *Story) ChooseChoiceIndex(index int) error {
-	if index < 0 || index >= len(s.state.CurrentChoices) {
+	choices := s.GetCurrentChoices()
+	if index < 0 || index >= len(choices) {
 		return fmt.Errorf("choice out of range")
 	}
+	choice := choices[index]
 
-	choice := s.state.CurrentChoices[index]
-
-	// Allow thread jumping etc (Simplified for now)
-
-	// Divert
-	s.state.SetCurrentPointer(s.PointerAtPath(choice.TargetPath))
-	s.state.CurrentChoices = make([]*Choice, 0)
-	if s.state.CurrentFlow != nil {
-		s.state.CurrentFlow.CurrentChoices = make([]*Choice, 0)
+	// Replace callstack with the one from the thread at the choosing point,
+	// so that we can jump into the right place in the flow. This is important
+	// in case the flow was forked by a new thread, which can create multiple
+	// leading edges for the story, each of which has its own context.
+	if choice.ThreadAtGeneration != nil {
+		s.state.GetCallStack().SetCurrentThread(choice.ThreadAtGeneration)
 	}
 
+	s.choosePath(choice.TargetPath, true)
 	return nil
+}
+
+// choosePath moves the story to the content at a path.
+func (s *Story) choosePath(path *Path, incrementingTurnIndex bool) {
+	s.state.SetChosenPath(s.PointerAtPath(path), incrementingTurnIndex)
+
+	// Take a note of newly visited containers for read counts etc
+	s.visitChangedContainersDueToDivert()
+}
+
+// visitContainer counts a visit to a container, if it wants its visits or
+// its turns counted.
+func (s *Story) visitContainer(container *Container, atStart bool) {
+	if container.CountingAtStartOnly && !atStart {
+		return
+	}
+	if container.VisitsShouldBeCounted {
+		s.state.IncrementVisitCountForContainer(container)
+	}
+	if container.TurnIndexShouldBeCounted {
+		s.state.RecordTurnIndexVisitToContainer(container)
+	}
+}
+
+// visitChangedContainersDueToDivert counts a visit to each container that the
+// story has just moved into, by comparing where it was with where it is.
+func (s *Story) visitChangedContainersDueToDivert() {
+	previousPointer := s.state.GetPreviousPointer()
+	pointer := s.state.GetCurrentPointer()
+
+	// Unless we're pointing *directly* at a piece of content, we don't do
+	// counting here. Otherwise, the main stepping function will do the
+	// counting.
+	if pointer.IsNull() || pointer.Index == -1 {
+		return
+	}
+
+	// First, find the previously open set of containers
+	prevContainers := make(map[*Container]bool)
+	if !previousPointer.IsNull() {
+		prevAncestor, ok := previousPointer.Resolve().(*Container)
+		if !ok {
+			prevAncestor = previousPointer.Container
+		}
+		for prevAncestor != nil {
+			prevContainers[prevAncestor] = true
+			prevAncestor, _ = prevAncestor.GetParent().(*Container)
+		}
+	}
+
+	// If the new object is a container itself, it will be visited
+	// automatically at the next actual content step. However, we need to walk
+	// up the new ancestry to see if there are more new containers
+	currentChildOfContainer := pointer.Resolve()
+
+	// Invalid pointer? May happen if attempting to divert past the end
+	if currentChildOfContainer == nil {
+		return
+	}
+
+	currentContainerAncestor, _ := currentChildOfContainer.GetParent().(*Container)
+	allChildrenEnteredAtStart := true
+	for currentContainerAncestor != nil &&
+		(!prevContainers[currentContainerAncestor] || currentContainerAncestor.CountingAtStartOnly) {
+		// Check whether this ancestor container is being entered at the
+		// start, by checking whether the child object is the first.
+		enteringAtStart := len(currentContainerAncestor.Content) > 0 &&
+			currentChildOfContainer == currentContainerAncestor.Content[0] &&
+			allChildrenEnteredAtStart
+
+		// Don't count it as entering at start if we're entering random
+		// somewhere within a container B that happens to be nested at index 0
+		// of container A. It only counts if we're diverting directly to the
+		// first leaf node.
+		if !enteringAtStart {
+			allChildrenEnteredAtStart = false
+		}
+
+		// Mark a visit to this container
+		s.visitContainer(currentContainerAncestor, enteringAtStart)
+
+		currentChildOfContainer = currentContainerAncestor
+		currentContainerAncestor, _ = currentContainerAncestor.GetParent().(*Container)
+	}
+}
+
+// visitCountForContainer returns how many times a container has been visited.
+// It is an error to ask about a container that doesn't count its visits.
+func (s *Story) visitCountForContainer(container *Container) int {
+	if !container.VisitsShouldBeCounted {
+		s.addError(fmt.Sprintf("Read count for target (%s) unknown.", container.Name()))
+		return 0
+	}
+	return s.state.VisitCountForContainer(container)
+}
+
+// containerAtPath returns the container at a path, or nil if the path doesn't
+// lead to one.
+func (s *Story) containerAtPath(path *Path) *Container {
+	if path == nil {
+		return nil
+	}
+	var current RuntimeObject = s.MainContent
+	for _, component := range path.Components {
+		container, ok := current.(*Container)
+		if !ok {
+			return nil
+		}
+		child, err := container.ContentAtPathComponent(component)
+		if err != nil {
+			return nil
+		}
+		current = child
+	}
+	container, _ := current.(*Container)
+	return container
 }
 
 func (s *Story) step() error {
 	shouldAddToStream := true
 
-	// Get current pointer
+	// Get current content
 	pointer := s.state.GetCurrentPointer()
 	if pointer.IsNull() {
-		// End of content
 		return nil
 	}
 
 	// Step directly to the first element of content in a container (if necessary)
-	obj := pointer.Resolve()
-
-	// Handle container entry (drilling down)
-	// Iterate while we are pointing at a container
-	// In Java: while(containerToEnter != nil) ...
-	for obj != nil {
-		container, isContainer := obj.(*Container)
-		if !isContainer {
-			break
-		}
-
+	containerToEnter, _ := pointer.Resolve().(*Container)
+	for containerToEnter != nil {
 		// Mark container as being entered
-		s.state.IncrementVisitCountForContainer(container)
+		s.visitContainer(containerToEnter, true)
 
 		// No content? the most we can do is step past it
-		if len(container.Content) == 0 {
+		if len(containerToEnter.Content) == 0 {
 			break
 		}
 
-		// Enter container
-		pointer = StartOf(container)
-
-		obj = pointer.Resolve()
+		pointer = StartOf(containerToEnter)
+		containerToEnter, _ = pointer.Resolve().(*Container)
 	}
-
 	s.state.SetCurrentPointer(pointer)
 
-	// Verification after entry
-	// If the container was empty, we stopped at the container itself.
-	// But the pointer is still pointing at the container in the parent.
-	// The nextContent() call effectively steps over it.
-
-	// TODO: Profiler step
-
-	// Is the current content Object:
-	// - Normal content
-	// - Or a logic/flow statement - if so, do it
-	// - Stop flow if we hit a stack pop when we're unable to pop
-
+	// Is the current content object:
+	//  - Normal content
+	//  - Or a logic/flow statement - if so, do it
+	// Stop flow if we hit a stack pop when we're unable to pop (e.g.
+	// return/done statement in knot that was diverted to rather than called
+	// as a function)
 	currentContentObj := pointer.Resolve()
 	isLogicOrFlowControl := s.PerformLogicAndFlowControl(currentContentObj)
 
@@ -542,7 +730,14 @@ func (s *Story) step() error {
 		shouldAddToStream = false
 	}
 
-	// TODO: Choice with condition?
+	// Choice with condition?
+	if choicePoint, ok := currentContentObj.(*ChoicePoint); ok {
+		if choice := s.processChoice(choicePoint); choice != nil {
+			s.state.AddGeneratedChoice(choice)
+		}
+		currentContentObj = nil
+		shouldAddToStream = false
+	}
 
 	// If the container has no content, then it will be the "content" itself,
 	// but we skip over it.
@@ -552,31 +747,46 @@ func (s *Story) step() error {
 
 	// Content to add to evaluation stack or the output stream
 	if shouldAddToStream {
-		// TODO: VariablePointerValue context fix
-
-		// Expression evaluation content
-		if s.state.GetInExpressionEvaluation() {
-			s.state.PushEvaluationStack(currentContentObj)
-		} else {
-			// Output stream content
-			s.state.PushToOutputStream(currentContentObj)
-		}
+		s.addContent(currentContentObj)
 	}
 
 	// Increment the content pointer, following diverts if necessary
-	err := s.NextContent()
-	if err != nil {
+	if err := s.NextContent(); err != nil {
 		return err
 	}
 
-	// TODO: StartThread command check
+	// Starting a thread should be done after the increment to the content
+	// pointer, so that when returning from the thread, it returns to the
+	// content after this instruction.
+	if cmd, ok := currentContentObj.(*ControlCommand); ok && cmd.CommandType == CommandTypeStartThread {
+		s.state.GetCallStack().PushThread()
+	}
 
 	return nil
 }
 
+// addContent puts a piece of content on the evaluation stack, if an
+// expression is being evaluated, or on the output stream.
+func (s *Story) addContent(content RuntimeObject) {
+	// If we're pushing a variable pointer onto the evaluation stack, ensure
+	// that it's specific to our current (possibly temporary) context index.
+	// And make a copy of the pointer so that we're not editing the original
+	// runtime object.
+	if varPointer, ok := content.(*VariablePointerValue); ok && varPointer.ContextIndex() == -1 {
+		contextIdx := s.state.GetCallStack().ContextForVariableNamed(varPointer.VariableName())
+		content = NewVariablePointerValue(varPointer.VariableName(), contextIdx)
+	}
+
+	if s.state.GetInExpressionEvaluation() {
+		s.state.PushEvaluationStack(content)
+	} else {
+		s.state.PushToOutputStream(content)
+	}
+}
+
 // NextContent moves the instruction pointer to the next content.
 func (s *Story) NextContent() error {
-	// Setting previousContentObject is critical for VisitChangedContainersDueToDivert
+	// Setting previousContentObject is critical for visitChangedContainersDueToDivert
 	s.state.SetPreviousPointer(s.state.GetCurrentPointer())
 
 	// Divert step?
@@ -584,48 +794,49 @@ func (s *Story) NextContent() error {
 		s.state.SetCurrentPointer(s.state.GetDivertedPointer())
 		s.state.SetDivertedPointer(NullPointer)
 
-		// TODO: visitChangedContainersDueToDivert()
+		// Internally uses the previous and the current pointer
+		s.visitChangedContainersDueToDivert()
 
 		// Diverted location has valid content?
 		if !s.state.GetCurrentPointer().IsNull() {
 			return nil
 		}
 
-		// Otherwise drop down and attempt to increment
+		// Otherwise, if diverted location doesn't have valid content, drop
+		// down and attempt to increment. This can happen if the diverted path
+		// is intentionally jumping to the end of a container - e.g. a
+		// Conditional that's re-joining
 	}
 
 	successfulPointerIncrement := s.IncrementContentPointer()
 
-	// Ran out of content? Try to auto-exit from a function,
-	// or finish evaluating the content of a thread
+	// Ran out of content? Try to auto-exit from a function, or finish
+	// evaluating the content of a thread
 	if !successfulPointerIncrement {
 		didPop := false
 
 		switch {
 		case s.state.GetCallStack().CanPopType(PushPopTypeFunction):
-			err := s.state.PopCallStack(PushPopTypeFunction)
-			if err != nil {
+			// Pop from the call stack
+			if err := s.state.PopCallStack(PushPopTypeFunction); err != nil {
 				s.state.AddError(fmt.Sprintf("Failed to pop callstack: %v", err))
 			}
 
+			// This pop was due to dropping off the end of a function that
+			// didn't return anything, so in this case, we make sure that the
+			// evaluator has something to chomp on if it needs it
 			if s.state.GetInExpressionEvaluation() {
 				s.state.PushEvaluationStack(NewVoid())
 			}
 			didPop = true
-		case s.state.GetCallStack().CanPop():
-			// Auto-pop ANY other type (Tunnel, etc)
-			// We effectively finished the content of a container that was pushed to the stack
-			err := s.state.PopCallStack(s.state.GetCallStack().CurrentElement().Type)
-			if err != nil {
-				s.state.AddError(fmt.Sprintf("Failed to pop callstack: %v", err))
-			}
+		case s.state.GetCallStack().CanPopThread():
+			s.state.GetCallStack().PopThread()
 			didPop = true
 		default:
 			s.state.TryExitFunctionEvaluationFromGame()
 		}
 
 		// Step past the point where we last called out
-
 		if didPop && !s.state.GetCurrentPointer().IsNull() {
 			return s.NextContent()
 		}
@@ -703,11 +914,6 @@ func (s *Story) PerformLogicAndFlowControl(content RuntimeObject) bool {
 	}
 	if n, ok := content.(*NativeFunctionCall); ok {
 		return s.performNativeFunction(n)
-	}
-
-	if c, ok := content.(*ChoicePoint); ok {
-		s.processChoice(c)
-		return true
 	}
 
 	return false
@@ -803,55 +1009,63 @@ func (s *Story) PointerAtContent(obj RuntimeObject) Pointer {
 }
 
 func (s *Story) performControlCommand(evalCommand *ControlCommand) bool {
-	switch evalCommand.CommandType {
-	case CommandTypeEvalStart:
-		s.state.SetInExpressionEvaluation(true)
-		return true
-	case CommandTypeEvalEnd:
-		s.state.SetInExpressionEvaluation(false)
-		return true
-	case CommandTypeEvalOutput:
-		s.evalOutput()
-		return true
-	case CommandTypeBeginString:
-		s.state.PushToOutputStream(evalCommand)
-		s.state.SetInExpressionEvaluation(false)
-		return true
-	case CommandTypeEndString:
-		s.endString()
-		return true
-	case CommandTypeNoOp:
-		return true
-	case CommandTypeDuplicate:
-		s.state.PushEvaluationStack(s.state.PeekEvaluationStack())
-		return true
-	case CommandTypePopEvaluatedValue:
-		s.state.PopEvaluationStack()
-		return true
-	case CommandTypePopFunction, CommandTypePopTunnel:
-		s.popFunctionOrTunnel(evalCommand.CommandType)
-		return true
-	case CommandTypeStartThread:
-		s.state.InThreadGeneration = true
-		return true
-	case CommandTypeDone:
-		if s.state.GetCallStack().CanPopThread() {
-			s.state.GetCallStack().PopThread()
-			s.state.SetDivertedPointer(s.state.GetCurrentPointer())
-			return true
-		}
-		s.state.SetCurrentPointer(NullPointer)
-		return true
-	case CommandTypeChoiceCount, CommandTypeTurns, CommandTypeTurnsSince, CommandTypeReadCount,
-		CommandTypeRandom, CommandTypeSeedRandom, CommandTypeVisitIndex, CommandTypeSequenceShuffleIndex,
-		CommandTypeListFromInt, CommandTypeListRange, CommandTypeListRandom,
-		CommandTypeBeginTag, CommandTypeEndTag:
-		// Stories that use these load, but can't be run correctly yet. Say so
-		// rather than carry on and produce the wrong text.
-		s.addError(fmt.Sprintf("the control command '%s' is not supported by this runtime yet", evalCommand.CommandType))
-		return true
+	if handler, ok := controlCommandHandlers[evalCommand.CommandType]; ok {
+		handler(s, evalCommand)
 	}
 	return true
+}
+
+// controlCommandHandlers holds what to do for each control command. Commands
+// that aren't listed do nothing.
+var controlCommandHandlers = map[CommandType]func(s *Story, command *ControlCommand){
+	CommandTypeEvalStart:  func(s *Story, _ *ControlCommand) { s.state.SetInExpressionEvaluation(true) },
+	CommandTypeEvalEnd:    func(s *Story, _ *ControlCommand) { s.state.SetInExpressionEvaluation(false) },
+	CommandTypeEvalOutput: func(s *Story, _ *ControlCommand) { s.evalOutput() },
+	CommandTypeBeginString: func(s *Story, command *ControlCommand) {
+		s.state.PushToOutputStream(command)
+		s.state.SetInExpressionEvaluation(false)
+	},
+	CommandTypeEndString: func(s *Story, _ *ControlCommand) { s.endString() },
+	CommandTypeDuplicate: func(s *Story, _ *ControlCommand) {
+		s.state.PushEvaluationStack(s.state.PeekEvaluationStack())
+	},
+	CommandTypePopEvaluatedValue: func(s *Story, _ *ControlCommand) { s.state.PopEvaluationStack() },
+	CommandTypePopFunction:       (*Story).popFunctionOrTunnel,
+	CommandTypePopTunnel:         (*Story).popFunctionOrTunnel,
+	CommandTypeChoiceCount: func(s *Story, _ *ControlCommand) {
+		s.state.PushEvaluationStack(NewIntValue(len(s.state.GetGeneratedChoices())))
+	},
+	CommandTypeTurns: func(s *Story, _ *ControlCommand) {
+		s.state.PushEvaluationStack(NewIntValue(s.state.CurrentTurnIndex + 1))
+	},
+	CommandTypeTurnsSince: (*Story).countForDivertTarget,
+	CommandTypeReadCount:  (*Story).countForDivertTarget,
+	CommandTypeRandom:     (*Story).random,
+	CommandTypeSeedRandom: (*Story).seedRandom,
+	CommandTypeVisitIndex: func(s *Story, _ *ControlCommand) {
+		// Index, not count
+		count := s.visitCountForContainer(s.state.GetCurrentPointer().Container) - 1
+		s.state.PushEvaluationStack(NewIntValue(count))
+	},
+	CommandTypeSequenceShuffleIndex: func(s *Story, _ *ControlCommand) {
+		s.state.PushEvaluationStack(NewIntValue(s.nextSequenceShuffleIndex()))
+	},
+	// StartThread is handled in the main step function
+	CommandTypeDone: (*Story).done,
+	// Force flow to end completely
+	CommandTypeEnd: func(s *Story, _ *ControlCommand) { s.state.ForceEnd() },
+
+	// Stories that use these load, but can't be run correctly yet. Say so
+	// rather than carry on and produce the wrong text.
+	CommandTypeListFromInt: (*Story).unsupportedCommand,
+	CommandTypeListRange:   (*Story).unsupportedCommand,
+	CommandTypeListRandom:  (*Story).unsupportedCommand,
+	CommandTypeBeginTag:    (*Story).unsupportedCommand,
+	CommandTypeEndTag:      (*Story).unsupportedCommand,
+}
+
+func (s *Story) unsupportedCommand(command *ControlCommand) {
+	s.addError(fmt.Sprintf("the control command '%s' is not supported by this runtime yet", command.CommandType))
 }
 
 // evalOutput moves the value on top of the evaluation stack to the output
@@ -873,88 +1087,267 @@ func (s *Story) evalOutput() {
 	s.state.PushToOutputStream(NewStringValue(fmt.Sprint(output)))
 }
 
-// popFunctionOrTunnel returns from a function or a tunnel. A tunnel can
-// return to a divert target left on the evaluation stack ("->-> target").
-func (s *Story) popFunctionOrTunnel(commandType CommandType) {
-	if commandType == CommandTypePopFunction {
-		_ = s.state.PopCallStack(PushPopTypeFunction)
+// popStatementNames describes the statement that ends each kind of call, for
+// error messages.
+var popStatementNames = map[PushPopType]string{
+	PushPopTypeFunction: "function return statement (~ return)",
+	PushPopTypeTunnel:   "tunnel onwards statement (->->)",
+}
+
+// popFunctionOrTunnel returns from a function or a tunnel.
+func (s *Story) popFunctionOrTunnel(command *ControlCommand) {
+	popType := PushPopTypeFunction
+	var overrideTunnelReturnTarget *DivertTargetValue
+
+	// Tunnel onwards is allowed to specify an optional override divert to go
+	// to immediately after returning: ->-> target. Otherwise it leaves a void.
+	if command.CommandType == CommandTypePopTunnel {
+		popType = PushPopTypeTunnel
+		if len(s.state.EvaluationStack) > 0 {
+			switch popped := s.state.PeekEvaluationStack().(type) {
+			case *DivertTargetValue:
+				overrideTunnelReturnTarget = popped
+				s.state.PopEvaluationStack()
+			case *Void:
+				s.state.PopEvaluationStack()
+			}
+		}
+	}
+
+	callStack := s.state.GetCallStack()
+	switch {
+	case s.state.TryExitFunctionEvaluationFromGame():
+	case callStack.CurrentElement().Type != popType || !callStack.CanPop():
+		expected := popStatementNames[callStack.CurrentElement().Type]
+		if !callStack.CanPop() {
+			expected = "end of flow (-> END or choice)"
+		}
+		s.addError(fmt.Sprintf("Found %s, when expected %s", popStatementNames[popType], expected))
+	default:
+		if err := s.state.PopCallStack(popType); err != nil {
+			s.addError(err.Error())
+			return
+		}
+
+		// Does tunnel onwards override by diverting to a new ->-> target?
+		if overrideTunnelReturnTarget != nil {
+			s.state.SetDivertedPointer(s.PointerAtPath(overrideTunnelReturnTarget.GetTargetPath()))
+		}
+	}
+}
+
+// countForDivertTarget implements TURNS_SINCE and READ_COUNT: both take a
+// divert target and look up a count for the container it points at.
+func (s *Story) countForDivertTarget(command *ControlCommand) {
+	target := s.state.PopEvaluationStack()
+	divertTarget, ok := target.(*DivertTargetValue)
+	if !ok {
+		extraNote := ""
+		if _, isInt := target.(*IntValue); isInt {
+			extraNote = ". Did you accidentally pass a read count ('knot_name') instead of a target ('-> knot_name')?"
+		}
+		s.addError(fmt.Sprintf("TURNS_SINCE expected a divert target (knot, stitch, label name), but saw %v%s", target, extraNote))
 		return
 	}
 
-	if len(s.state.EvaluationStack) > 0 {
-		if divertVal, ok := s.state.PeekEvaluationStack().(*DivertTargetValue); ok {
-			s.state.PopEvaluationStack()
-			if err := s.state.PopCallStack(PushPopTypeTunnel); err != nil {
-				s.state.AddError(fmt.Sprintf("formatting error: %v", err))
-			}
-			s.state.SetDivertedPointer(s.PointerAtPath(divertVal.GetTargetPath()))
+	isTurnsSince := command.CommandType == CommandTypeTurnsSince
+	container := s.containerAtPath(divertTarget.GetTargetPath())
+
+	var count int
+	switch {
+	case container == nil:
+		// Turn count defaults to never/unknown; visit count to 0, which
+		// allows entry
+		if isTurnsSince {
+			count = -1
+		}
+		s.state.AddWarning(fmt.Sprintf("Failed to find container for %s lookup at %s",
+			command.CommandType, divertTarget.GetTargetPath()))
+	case isTurnsSince:
+		if !container.TurnIndexShouldBeCounted {
+			s.addError(fmt.Sprintf("TURNS_SINCE() for target (%s) unknown.", container.Name()))
 			return
 		}
+		count = s.state.TurnsSinceForContainer(container)
+	default:
+		count = s.visitCountForContainer(container)
 	}
 
-	_ = s.state.PopCallStack(PushPopTypeTunnel)
+	s.state.PushEvaluationStack(NewIntValue(count))
 }
 
-//nolint:gocognit
+// random implements RANDOM(min, max). The result depends only on the story's
+// seed and on how many random numbers it has used, so a saved story carries
+// on with the same numbers.
+func (s *Story) random(_ *ControlCommand) {
+	maxInt, maxOK := s.state.PopEvaluationStack().(*IntValue)
+	minInt, minOK := s.state.PopEvaluationStack().(*IntValue)
+	if !minOK {
+		s.addError("Invalid value for minimum parameter of RANDOM(min, max)")
+		return
+	}
+	if !maxOK {
+		s.addError("Invalid value for maximum parameter of RANDOM(min, max)")
+		return
+	}
+
+	// +1 because it's inclusive of min and max, for e.g. RANDOM(1,6) for a
+	// dice roll.
+	randomRange := maxInt.Value - minInt.Value + 1
+	if randomRange <= 0 {
+		s.addError(fmt.Sprintf("RANDOM was called with minimum as %d and maximum as %d. The maximum must be larger",
+			minInt.Value, maxInt.Value))
+		return
+	}
+
+	resultSeed := s.state.StorySeed + s.state.PreviousRandom
+	nextRandom := newJavaRandom(resultSeed).nextPositiveInt()
+	s.state.PushEvaluationStack(NewIntValue(nextRandom%randomRange + minInt.Value))
+
+	// Next random number (rather than keeping the generator around)
+	s.state.PreviousRandom++
+}
+
+// seedRandom implements SEED_RANDOM(seed).
+func (s *Story) seedRandom(_ *ControlCommand) {
+	seed, ok := s.state.PopEvaluationStack().(*IntValue)
+	if !ok {
+		s.addError("Invalid value passed to SEED_RANDOM")
+		return
+	}
+
+	// Story seed affects both RANDOM and shuffle behavior
+	s.state.StorySeed = seed.Value
+	s.state.PreviousRandom = 0
+
+	// SEED_RANDOM returns nothing.
+	s.state.PushEvaluationStack(NewVoid())
+}
+
+// nextSequenceShuffleIndex picks the next element of a shuffled sequence.
+//
+// Note that this is O(n), since it re-evaluates the shuffle indices from a
+// consistent seed each time.
+func (s *Story) nextSequenceShuffleIndex() int {
+	numElementsVal, ok := s.state.PopEvaluationStack().(*IntValue)
+	if !ok {
+		s.addError("expected number of elements in sequence for shuffle index")
+		return 0
+	}
+	seqCountVal, ok := s.state.PopEvaluationStack().(*IntValue)
+	if !ok || numElementsVal.Value <= 0 {
+		s.addError("expected the visit count of the sequence for shuffle index")
+		return 0
+	}
+
+	seqContainer := s.state.GetCurrentPointer().Container
+	numElements := numElementsVal.Value
+	loopIndex := seqCountVal.Value / numElements
+	iterationIndex := seqCountVal.Value % numElements
+
+	// Generate the same shuffle based on:
+	//  - The hash of this container, to make sure it's consistent each time
+	//    the runtime returns to the sequence
+	//  - How many times the runtime has looped around this full shuffle
+	sequenceHash := 0
+	for _, unit := range utf16.Encode([]rune(seqContainer.GetPath().String())) {
+		sequenceHash += int(unit)
+	}
+	random := newJavaRandom(sequenceHash + loopIndex + s.state.StorySeed)
+
+	unpickedIndices := make([]int, numElements)
+	for i := range unpickedIndices {
+		unpickedIndices[i] = i
+	}
+
+	for i := 0; ; i++ {
+		chosen := random.nextPositiveInt() % len(unpickedIndices)
+		chosenIndex := unpickedIndices[chosen]
+		unpickedIndices = append(unpickedIndices[:chosen], unpickedIndices[chosen+1:]...)
+
+		if i == iterationIndex {
+			return chosenIndex
+		}
+	}
+}
+
+// done implements "-> DONE": it ends the current thread, or stops the flow
+// if there is no thread to end.
+func (s *Story) done(_ *ControlCommand) {
+	// We may exist in the context of the initial act of creating the thread,
+	// or in the context of evaluating the content.
+	if s.state.GetCallStack().CanPopThread() {
+		s.state.GetCallStack().PopThread()
+		return
+	}
+
+	// In normal flow - allow safe exit without warning
+	s.state.DidSafeExit = true
+
+	// Stop flow in current thread
+	s.state.SetCurrentPointer(NullPointer)
+}
+
 func (s *Story) performDivert(divert *Divert) bool {
-	if s.state.InThreadGeneration {
-		if divert.PushesToStack {
-			s.state.CallStack.Push(divert.StackPushType, 0, len(s.state.GetOutputStream()))
-		}
-
-		s.state.InThreadGeneration = false
-		s.state.CallStack.PushThread()
-
-		prevThread := s.state.CallStack.Threads[len(s.state.CallStack.Threads)-2]
-		elem := prevThread.CallStack[len(prevThread.CallStack)-1]
-		elem.CurrentPointer.Index++
-	}
-
 	if divert.IsConditional {
-		if len(s.state.EvaluationStack) > 0 {
-			cond := s.state.PopEvaluationStack()
-			if !s.IsTruthy(cond) {
-				return true
-			}
+		// False conditional? Cancel divert
+		if !s.IsTruthy(s.state.PopEvaluationStack()) {
+			return true
 		}
 	}
 
-	if divert.IsExternal {
-		err := s.callExternalFunction(divert.TargetPath.String(), divert.ExternalArgs)
-		if err != nil {
+	switch {
+	case divert.HasVariableTarget():
+		target := s.variableDivertTarget(divert.VariableDivertName)
+		if target == nil {
+			return true
+		}
+		s.state.SetDivertedPointer(s.PointerAtPath(target.GetTargetPath()))
+	case divert.IsExternal:
+		if err := s.callExternalFunction(divert.TargetPath.String(), divert.ExternalArgs); err != nil {
 			s.addError(err.Error())
 		}
 		return true
-	}
-
-	targetPath := divert.TargetPath
-
-	if divert.VariableDivertName != "" {
-		val := s.state.GetVariablesState().GetVariableWithName(divert.VariableDivertName)
-		if val != nil {
-			if dv, ok := val.(*DivertTargetValue); ok {
-				targetPath = dv.GetTargetPath()
-			}
-		}
+	case divert.TargetPath == nil:
+		return true
+	default:
+		s.state.SetDivertedPointer(s.PointerAtPath(s.absolutePath(divert, divert.TargetPath)))
 	}
 
 	if divert.PushesToStack {
-		s.state.CallStack.Push(divert.StackPushType, 0, len(s.state.GetOutputStream()))
+		s.state.GetCallStack().Push(divert.StackPushType, 0, len(s.state.GetOutputStream()))
 	}
 
-	if targetPath == nil && divert.VariableDivertName == "" {
-		return true
+	if s.state.GetDivertedPointer().IsNull() {
+		s.addError("Divert resolution failed: " + divert.TargetPath.String())
 	}
 
-	if targetPath != nil && targetPath.IsRelative {
-		ptr := s.state.GetCurrentPointer()
-		if !ptr.IsNull() {
-			targetPath = ptr.Path().PathByAppendingPath(targetPath)
-		}
-	}
-
-	s.state.SetDivertedPointer(s.PointerAtPath(targetPath))
 	return true
+}
+
+// variableDivertTarget returns the divert target held by a variable, for a
+// divert such as "-> x". It records an error and returns nil if the variable
+// doesn't hold one.
+func (s *Story) variableDivertTarget(varName string) *DivertTargetValue {
+	varContents := s.state.GetVariablesState().GetVariableWithName(varName)
+	if varContents == nil {
+		s.addError("Tried to divert using a target from a variable that could not be found (" + varName + ")")
+		return nil
+	}
+
+	target, ok := varContents.(*DivertTargetValue)
+	if !ok {
+		message := "Tried to divert to a target from a variable, but the variable (" + varName +
+			") didn't contain a divert target, it "
+		if intContent, isInt := varContents.(*IntValue); isInt && intContent.Value == 0 {
+			message += "was empty/null (the value 0)."
+		} else {
+			message += fmt.Sprintf("contained '%v'.", varContents)
+		}
+		s.addError(message)
+		return nil
+	}
+	return target
 }
 
 func (s *Story) performVariableReference(varRef *VariableReference) bool {
@@ -965,7 +1358,7 @@ func (s *Story) performVariableReference(varRef *VariableReference) bool {
 			s.addError("read count target not found: " + varRef.PathForCount.String())
 			return true
 		}
-		s.state.PushEvaluationStack(NewIntValue(s.state.VisitCountForContainer(container)))
+		s.state.PushEvaluationStack(NewIntValue(s.visitCountForContainer(container)))
 		return true
 	}
 

@@ -169,7 +169,7 @@ func TestSaveInspection(t *testing.T) {
                 "ev", "str", "^Option", "/str", "/ev", 
                 {"*": ".^.c-0", "flg": 20}, 
                 "done", 
-                {"c-0": ["^Done", "done"]}
+                {"c-0": ["^Done", "done", {"#f": 5}]}
             ]}
         ],
         "inkVersion": 21

@@ -32,7 +32,7 @@ func TestChoiceCreation(t *testing.T) {
 }
 
 func TestChoiceInteraction(t *testing.T) {
-	jsonStr := `{"root": [["^Start.", "\n", "ev", "str", "^Option A", "/str", "/ev", {"*": ".^.c-0","flg": 20}, "ev", "str", "^Option B", "/str", "/ev", {"*": ".^.c-1","flg": 20}, "\n", "done", {"c-0": ["\n", "^You chose A.", "\n", "done", {"#n": ""}], "c-1": ["\n", "^You chose B.", "\n", "done", {"#n": ""}]}], null], "inkVersion": 21}`
+	jsonStr := `{"root": [["^Start.", "\n", "ev", "str", "^Option A", "/str", "/ev", {"*": ".^.c-0","flg": 20}, "ev", "str", "^Option B", "/str", "/ev", {"*": ".^.c-1","flg": 20}, "\n", "done", {"c-0": ["\n", "^You chose A.", "\n", "done", {"#f": 5}], "c-1": ["\n", "^You chose B.", "\n", "done", {"#f": 5}]}], null], "inkVersion": 21}`
 
 	story, err := NewStory(jsonStr)
 	if err != nil {
