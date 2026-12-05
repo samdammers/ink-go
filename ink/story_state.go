@@ -1,7 +1,6 @@
 package ink
 
 import (
-	"fmt"
 	"math/rand"
 	"strings"
 )
@@ -25,9 +24,6 @@ type StoryState struct {
 
 	Story *Story
 
-	CurrentChoices   []*Choice
-	GeneratedChoices []*Choice
-
 	CurrentFlow    *Flow
 	NamedFlows     map[string]*Flow
 	AliveFlowNames []string
@@ -37,8 +33,6 @@ type StoryState struct {
 	CurrentTags           []string
 	CurrentErrors         []string
 	CurrentWarnings       []string
-
-	InThreadGeneration bool
 }
 
 // NewStoryState creates a new StoryState.
@@ -49,8 +43,6 @@ func NewStoryState(story *Story) *StoryState {
 		TurnIndices:      make(map[*Container]int),
 		CurrentTurnIndex: -1,
 		EvaluationStack:  make([]RuntimeObject, 0),
-		CurrentChoices:   make([]*Choice, 0),
-		GeneratedChoices: make([]*Choice, 0),
 		NamedFlows:       make(map[string]*Flow),
 		AliveFlowNames:   []string{}, // Will be populated
 	}
@@ -108,6 +100,12 @@ func (ss *StoryState) SetCurrentPointer(p Pointer) {
 	ss.GetCallStack().CurrentElement().CurrentPointer = p
 }
 
+// GetPreviousPointer returns the pointer to the content that ran before the
+// current content.
+func (ss *StoryState) GetPreviousPointer() Pointer {
+	return ss.GetCallStack().CurrentThread().PreviousPointer
+}
+
 // SetPreviousPointer sets the previous pointer.
 func (ss *StoryState) SetPreviousPointer(p Pointer) {
 	ss.GetCallStack().CurrentThread().PreviousPointer = p
@@ -150,14 +148,15 @@ func (ss *StoryState) PopCallStack(popType PushPopType) error {
 	return nil
 }
 
-// TryExitFunctionEvaluationFromGame tries to exit function evaluation from game.
-func (ss *StoryState) TryExitFunctionEvaluationFromGame() {
-	if ss.GetCallStack().CanPopType(PushPopTypeFunctionEvaluationFromGame) {
-		err := ss.GetCallStack().Pop(PushPopTypeFunctionEvaluationFromGame)
-		if err != nil {
-			ss.AddError(fmt.Sprintf("Failed to pop callstack: %v", err))
-		}
+// TryExitFunctionEvaluationFromGame ends a function that was called from game
+// code, if the story is in one. It reports whether it was.
+func (ss *StoryState) TryExitFunctionEvaluationFromGame() bool {
+	if !ss.GetCallStack().ElementIsEvaluateFromGame() {
+		return false
 	}
+	ss.SetCurrentPointer(NullPointer)
+	ss.DidSafeExit = true
+	return true
 }
 
 // GetInExpressionEvaluation returns if we are in expression evaluation.
@@ -606,8 +605,6 @@ func (ss *StoryState) Copy() *StoryState {
 	cp.VariablesState = ss.VariablesState.Copy(cp.CallStack)
 
 	cp.EvaluationStack = append([]RuntimeObject(nil), ss.EvaluationStack...)
-	cp.CurrentChoices = append([]*Choice(nil), ss.CurrentChoices...)
-	cp.GeneratedChoices = append([]*Choice(nil), ss.GeneratedChoices...)
 	cp.CurrentTags = append([]string(nil), ss.CurrentTags...)
 	cp.CurrentErrors = append([]string(nil), ss.CurrentErrors...)
 	cp.CurrentWarnings = append([]string(nil), ss.CurrentWarnings...)
@@ -629,9 +626,40 @@ func (ss *StoryState) GetOutputStream() []RuntimeObject {
 	return ss.CurrentFlow.OutputStream
 }
 
-// GetGeneratedChoices returns the list of choices generated in the current chunk.
+// GetGeneratedChoices returns every choice that has been generated since the
+// last one was chosen, including the ones that aren't shown to the player.
 func (ss *StoryState) GetGeneratedChoices() []*Choice {
 	return ss.CurrentFlow.CurrentChoices
+}
+
+// CanContinue returns true if there is more content to run.
+func (ss *StoryState) CanContinue() bool {
+	return !ss.GetCurrentPointer().IsNull() && !ss.HasError()
+}
+
+// GetCurrentChoices returns the choices that are on offer. While the story
+// can still produce text there are none, since choices always come at the end.
+func (ss *StoryState) GetCurrentChoices() []*Choice {
+	if ss.CanContinue() {
+		return nil
+	}
+	return ss.CurrentFlow.CurrentChoices
+}
+
+// SetChosenPath moves the story to a new place, as the result of a choice or
+// of a request from game code.
+func (ss *StoryState) SetChosenPath(pointer Pointer, incrementingTurnIndex bool) {
+	// Changing direction, assume we need to clear current set of choices
+	ss.CurrentFlow.CurrentChoices = make([]*Choice, 0)
+
+	if !pointer.IsNull() && pointer.Index == -1 {
+		pointer.Index = 0
+	}
+	ss.SetCurrentPointer(pointer)
+
+	if incrementingTurnIndex {
+		ss.CurrentTurnIndex++
+	}
 }
 
 // AddGeneratedChoice adds a choice.
@@ -669,10 +697,10 @@ func (ss *StoryState) GetCurrentWarnings() []string {
 	return ss.CurrentWarnings
 }
 
-// ResetOutput resets the output stream.
+// ResetOutput resets the output stream. Choices are kept: a thread can
+// generate them several lines before the story stops to offer them.
 func (ss *StoryState) ResetOutput() {
 	ss.CurrentFlow.OutputStream = make([]RuntimeObject, 0)
-	ss.CurrentFlow.CurrentChoices = make([]*Choice, 0)
 	ss.OutputStreamDirty = true
 }
 
@@ -709,11 +737,18 @@ func (ss *StoryState) RecordTurnIndexVisitToContainer(container *Container) {
 	ss.TurnIndices[container] = ss.CurrentTurnIndex
 }
 
+// TurnsSinceForContainer returns the number of turns since the container was
+// last visited, or -1 if it never was.
+func (ss *StoryState) TurnsSinceForContainer(container *Container) int {
+	if index, ok := ss.TurnIndices[container]; ok {
+		return ss.CurrentTurnIndex - index
+	}
+	return -1
+}
+
 // ForceEnd ends the story immediately, e.g. after an error in its content.
 func (ss *StoryState) ForceEnd() {
 	ss.GetCallStack().Reset()
-	ss.CurrentChoices = make([]*Choice, 0)
-	ss.GeneratedChoices = make([]*Choice, 0)
 	ss.CurrentFlow.CurrentChoices = make([]*Choice, 0)
 	ss.SetCurrentPointer(NullPointer)
 	ss.SetPreviousPointer(NullPointer)

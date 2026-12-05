@@ -192,17 +192,12 @@ func (cs *CallStack) CanPopType(popType PushPopType) bool {
 	return cs.CurrentElement().Type == popType
 }
 
-// Push pushes a new element onto the stack.
+// Push pushes a new element onto the stack. It starts at the current content
+// pointer, and is moved to the target of the call by the divert that follows.
 func (cs *CallStack) Push(pushType PushPopType, externalEvaluationStackHeight int, outputStreamLengthWithPushed int) {
-	// When changing content pointer during a function call, we usually want to pointer
-	// relative to where the function call is.
 	element := NewCallStackElement(pushType, cs.CurrentElement().CurrentPointer, false)
 	element.EvaluationStackHeightWhenPushed = externalEvaluationStackHeight
 	element.FunctionStartInOutputStream = outputStreamLengthWithPushed
-
-	// The element we push should point to the instruction AFTER the current one,
-	// so that when we return, we continue execution.
-	element.CurrentPointer.Index++
 
 	cs.CurrentThread().CallStack = append(cs.CurrentThread().CallStack, element)
 }
@@ -215,14 +210,6 @@ func (cs *CallStack) Pop(popType PushPopType) error {
 		return nil
 	}
 	return fmt.Errorf("mismatched push/pop in CallStack")
-}
-
-// Fork creates a new thread.
-func (cs *CallStack) Fork() {
-	thread := cs.CurrentThread().Copy()
-	cs.ThreadCounter++
-	thread.ThreadIndex = cs.ThreadCounter
-	cs.Threads = append(cs.Threads, thread)
 }
 
 // GetDepth returns the depth of the current thread's stack.
