@@ -9,6 +9,11 @@ import (
 
 // Story is the main entry point for the ink runtime.
 type Story struct {
+	// stateSnapshotAtLastNewline is the state as it was when the output last
+	// ended in a line break, kept while Continue looks ahead. See
+	// continueSingleStep.
+	stateSnapshotAtLastNewline *StoryState
+
 	MainContent       *Container
 	state             *StoryState
 	ListDefinitions   *ListDefinitionsOrigin
@@ -222,82 +227,21 @@ func (s *Story) ContinueMaximally() (string, error) {
 	return sb.String(), nil
 }
 
-// CurrentText returns the current output text.
-// CurrentText returns the current output text.
-//
-//nolint:gocognit
+// CurrentText returns the text of the line that Continue produced.
 func (s *Story) CurrentText() string {
-	var sb strings.Builder
-	glueActive := false
-
-	for _, obj := range s.state.GetOutputStream() {
-		var txt string
-		isNewline := false
-		isInlineWhitespace := false
-		isGlue := false
-
-		if _, ok := obj.(*Glue); ok {
-			isGlue = true
-		} else {
-			switch v := obj.(type) {
-			case *StringValue:
-				txt = v.Value
-				isNewline = v.isNewline
-				isInlineWhitespace = v.isInlineWhitespace
-			case *IntValue:
-				txt = v.String()
-			case *FloatValue:
-				txt = v.String()
-			case *ListValue:
-				txt = v.String()
-			case *BoolValue:
-				txt = v.String()
-			case *Void:
-				continue
-			default:
-				continue
-			}
-		}
-
-		if isGlue {
-			// Glue logic: Remove immediately preceding newline from the buffer
-			str := sb.String()
-			lastNonWS := -1
-			for i := len(str) - 1; i >= 0; i-- {
-				c := str[i]
-				if c != ' ' && c != '\t' && c != '\n' {
-					lastNonWS = i
-					break
-				}
-			}
-
-			if lastNonWS < len(str)-1 {
-				suffix := str[lastNonWS+1:]
-				if strings.ContainsRune(suffix, '\n') {
-					newSuffix := strings.ReplaceAll(suffix, "\n", "")
-					sb.Reset()
-					sb.WriteString(str[:lastNonWS+1])
-					sb.WriteString(newSuffix)
-				}
-			}
-			glueActive = true
-		} else {
-			if isNewline {
-				if glueActive {
-					continue
-				}
-			} else {
-				if !isInlineWhitespace {
-					glueActive = false
-				}
-			}
-			sb.WriteString(txt)
-		}
-	}
-	return sb.String()
+	return s.state.CurrentText()
 }
 
-// --- Internal Story Logic ---
+// outputStateChange describes what has happened to the output since the
+// story last reached the end of a line.
+type outputStateChange int
+
+const (
+	outputNoChange outputStateChange = iota
+	outputExtendedBeyondNewline
+	outputNewlineRemoved
+)
+
 func (s *Story) continueInternal(millisecsLimitAsync float64) error {
 	_ = millisecsLimitAsync // Unused currently, but part of standard structure
 
@@ -305,17 +249,24 @@ func (s *Story) continueInternal(millisecsLimitAsync float64) error {
 	s.MainContent.GetPath()
 
 	s.state.ResetOutput()
+	s.stateSnapshotAtLastNewline = nil
 
 	// Step loop
+	outputStreamEndsInNewline := false
 	for s.canContinueInternal() {
-		err := s.step()
+		var err error
+		outputStreamEndsInNewline, err = s.continueSingleStep()
 		if err != nil {
 			return err
 		}
-		if s.state.OutputStreamEndsInNewline() {
+		if outputStreamEndsInNewline {
 			break
 		}
 	}
+
+	// A line break at the very end of the content was held back in case
+	// something glued onto it. Nothing did, so nothing needs undoing.
+	s.stateSnapshotAtLastNewline = nil
 
 	// Move generated choices to current choices
 	if len(s.state.GeneratedChoices) > 0 {
@@ -327,6 +278,94 @@ func (s *Story) continueInternal(millisecsLimitAsync float64) error {
 	}
 
 	return nil
+}
+
+// continueSingleStep runs one step of the story and reports whether the
+// current line is complete.
+//
+// Reaching a line break doesn't mean that the line is finished: the content
+// that follows may start with glue, which removes the break, or be a function
+// call that prints nothing. So when the output ends in a line break, the
+// state is saved and the story carries on, looking ahead. As soon as more
+// text appears the line was finished after all, and the saved state is
+// restored so that the text is produced again by the next Continue. If the
+// line break disappears instead, the saved state is dropped.
+func (s *Story) continueSingleStep() (bool, error) {
+	if err := s.step(); err != nil {
+		return false, err
+	}
+
+	// Don't save/rewind during string evaluation, which is e.g. used for choices
+	if s.state.InStringEvaluation() {
+		return false, nil
+	}
+
+	// We previously found a newline, but were we just double checking that
+	// it wouldn't immediately be removed by glue?
+	if s.stateSnapshotAtLastNewline != nil {
+		change := calculateNewlineOutputStateChange(
+			s.stateSnapshotAtLastNewline.CurrentText(), s.state.CurrentText())
+
+		switch change {
+		case outputExtendedBeyondNewline:
+			// The last time we saw a newline, it was definitely the end of
+			// the line, so we want to rewind to that point.
+			s.state = s.stateSnapshotAtLastNewline
+			s.stateSnapshotAtLastNewline = nil
+			return true, nil
+		case outputNewlineRemoved:
+			// Newline that previously existed is no longer valid - e.g.
+			// glue was encountered that caused it to be removed.
+			s.stateSnapshotAtLastNewline = nil
+		case outputNoChange:
+		}
+	}
+
+	// Current content ends in a newline - approaching end of our evaluation
+	if s.state.OutputStreamEndsInNewline() {
+		if s.canContinueInternal() {
+			// If we can continue evaluation for a bit: create a snapshot in
+			// case we need to rewind. We're going to continue stepping in
+			// case we see glue or some non-text content such as choices.
+			if s.stateSnapshotAtLastNewline == nil {
+				s.stateSnapshotAtLastNewline = s.state
+				s.state = s.state.Copy()
+			}
+		} else {
+			// Can't continue, so we're about to exit - make sure we don't
+			// have an old state hanging around.
+			s.stateSnapshotAtLastNewline = nil
+		}
+	}
+
+	return false, nil
+}
+
+// calculateNewlineOutputStateChange compares the text at the last line break
+// with the text now.
+func calculateNewlineOutputStateChange(prevText, currText string) outputStateChange {
+	// Simple case: nothing's changed, and we still have a newline at the end
+	// of the current content
+	newlineStillExists := len(currText) >= len(prevText) && prevText != "" && currText[len(prevText)-1] == '\n'
+	if len(prevText) == len(currText) && newlineStillExists {
+		return outputNoChange
+	}
+
+	// Old newline has been removed, it wasn't the end of the line after all
+	if !newlineStillExists {
+		return outputNewlineRemoved
+	}
+
+	// There must be new content - check whether it's just whitespace
+	for i := len(prevText); i < len(currText); i++ {
+		if c := currText[i]; c != ' ' && c != '\t' {
+			return outputExtendedBeyondNewline
+		}
+	}
+
+	// There's new text but it's just spaces and tabs, so there's still the
+	// potential for glue to kill the newline.
+	return outputNoChange
 }
 
 // CanContinueInternal checks if the story logic can continue stepping.
@@ -763,7 +802,6 @@ func (s *Story) PointerAtContent(obj RuntimeObject) Pointer {
 	return NullPointer
 }
 
-//nolint:gocognit
 func (s *Story) performControlCommand(evalCommand *ControlCommand) bool {
 	switch evalCommand.CommandType {
 	case CommandTypeEvalStart:
@@ -773,12 +811,14 @@ func (s *Story) performControlCommand(evalCommand *ControlCommand) bool {
 		s.state.SetInExpressionEvaluation(false)
 		return true
 	case CommandTypeEvalOutput:
-		if len(s.state.EvaluationStack) > 0 {
-			output := s.state.PopEvaluationStack()
-			if _, isVoid := output.(*Void); !isVoid {
-				s.state.PushToOutputStream(output)
-			}
-		}
+		s.evalOutput()
+		return true
+	case CommandTypeBeginString:
+		s.state.PushToOutputStream(evalCommand)
+		s.state.SetInExpressionEvaluation(false)
+		return true
+	case CommandTypeEndString:
+		s.endString()
 		return true
 	case CommandTypeNoOp:
 		return true
@@ -789,28 +829,7 @@ func (s *Story) performControlCommand(evalCommand *ControlCommand) bool {
 		s.state.PopEvaluationStack()
 		return true
 	case CommandTypePopFunction, CommandTypePopTunnel:
-		pushPopType := PushPopTypeFunction
-		if evalCommand.CommandType == CommandTypePopTunnel {
-			pushPopType = PushPopTypeTunnel
-
-			if len(s.state.EvaluationStack) > 0 {
-				peek := s.state.PeekEvaluationStack()
-				if divertVal, ok := peek.(*DivertTargetValue); ok {
-					s.state.PopEvaluationStack()
-					err := s.state.PopCallStack(pushPopType) // Ignore error?
-					if err != nil {
-						s.state.AddError(fmt.Sprintf("formatting error: %v", err))
-					}
-					s.state.SetDivertedPointer(s.PointerAtPath(divertVal.GetTargetPath()))
-					return true
-				}
-			}
-		}
-
-		err := s.state.PopCallStack(pushPopType)
-		if err != nil {
-			return true
-		}
+		s.popFunctionOrTunnel(evalCommand.CommandType)
 		return true
 	case CommandTypeStartThread:
 		s.state.InThreadGeneration = true
@@ -835,11 +854,52 @@ func (s *Story) performControlCommand(evalCommand *ControlCommand) bool {
 	return true
 }
 
+// evalOutput moves the value on top of the evaluation stack to the output
+// stream, as text.
+func (s *Story) evalOutput() {
+	// If the expression turned out to be empty, there may not be anything on the stack
+	if len(s.state.EvaluationStack) == 0 {
+		return
+	}
+	output := s.state.PopEvaluationStack()
+
+	// Functions may evaluate to Void, in which case we skip output
+	if _, isVoid := output.(*Void); isVoid {
+		return
+	}
+
+	// The output rules (glue, whitespace) work on text, so numbers and lists
+	// go into the output stream as text too.
+	s.state.PushToOutputStream(NewStringValue(fmt.Sprint(output)))
+}
+
+// popFunctionOrTunnel returns from a function or a tunnel. A tunnel can
+// return to a divert target left on the evaluation stack ("->-> target").
+func (s *Story) popFunctionOrTunnel(commandType CommandType) {
+	if commandType == CommandTypePopFunction {
+		_ = s.state.PopCallStack(PushPopTypeFunction)
+		return
+	}
+
+	if len(s.state.EvaluationStack) > 0 {
+		if divertVal, ok := s.state.PeekEvaluationStack().(*DivertTargetValue); ok {
+			s.state.PopEvaluationStack()
+			if err := s.state.PopCallStack(PushPopTypeTunnel); err != nil {
+				s.state.AddError(fmt.Sprintf("formatting error: %v", err))
+			}
+			s.state.SetDivertedPointer(s.PointerAtPath(divertVal.GetTargetPath()))
+			return
+		}
+	}
+
+	_ = s.state.PopCallStack(PushPopTypeTunnel)
+}
+
 //nolint:gocognit
 func (s *Story) performDivert(divert *Divert) bool {
 	if s.state.InThreadGeneration {
 		if divert.PushesToStack {
-			s.state.CallStack.Push(divert.StackPushType, 0, 0)
+			s.state.CallStack.Push(divert.StackPushType, 0, len(s.state.GetOutputStream()))
 		}
 
 		s.state.InThreadGeneration = false
@@ -879,7 +939,7 @@ func (s *Story) performDivert(divert *Divert) bool {
 	}
 
 	if divert.PushesToStack {
-		s.state.CallStack.Push(divert.StackPushType, 0, 0)
+		s.state.CallStack.Push(divert.StackPushType, 0, len(s.state.GetOutputStream()))
 	}
 
 	if targetPath == nil && divert.VariableDivertName == "" {
@@ -951,4 +1011,49 @@ func (s *Story) absolutePath(obj RuntimeObject, path *Path) *Path {
 		return path
 	}
 	return obj.GetPath().PathByAppendingPath(path)
+}
+
+// endString finishes a string that was started with BeginString: the text
+// that was output since then is taken back out of the output stream, joined,
+// and pushed onto the evaluation stack as a single string value.
+func (s *Story) endString() {
+	stream := s.state.GetOutputStream()
+
+	var tags []RuntimeObject
+	var parts []string
+
+	outputCountConsumed := 0
+	for i := len(stream) - 1; i >= 0; i-- {
+		obj := stream[i]
+		outputCountConsumed++
+
+		if cmd, ok := obj.(*ControlCommand); ok && cmd.CommandType == CommandTypeBeginString {
+			break
+		}
+		switch content := obj.(type) {
+		case *Tag:
+			tags = append(tags, content)
+		case *StringValue:
+			parts = append(parts, content.Value)
+		}
+	}
+
+	// Consume the content that was produced for this string
+	s.state.PopFromOutputStream(outputCountConsumed)
+
+	// Rescue the tags that we want actually to keep on the output stack
+	// rather than consume as part of the string we're building.
+	for i := len(tags) - 1; i >= 0; i-- {
+		s.state.PushToOutputStream(tags[i])
+	}
+
+	// The parts were collected back to front
+	var sb strings.Builder
+	for i := len(parts) - 1; i >= 0; i-- {
+		sb.WriteString(parts[i])
+	}
+
+	// Return to expression evaluation (from content mode)
+	s.state.SetInExpressionEvaluation(true)
+	s.state.PushEvaluationStack(NewStringValue(sb.String()))
 }
